@@ -1,0 +1,9 @@
+/target
+/.pppixel
+*.log
+.DS_Store
+egm_*.md
+/dist
+/captures
+*.swp
+*.swo

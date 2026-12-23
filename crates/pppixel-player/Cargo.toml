@@ -1,0 +1,20 @@
+[package]
+name = "pppixel-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+pollster = "0.4"
+pppixel-core = { path = "../pppixel-core" }
+pppixel-gfx = { path = "../pppixel-gfx" }
+pppixel-script = { path = "../pppixel-script" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wgpu = { workspace = true }
+winit = "0.30"

@@ -1,0 +1,34 @@
+[package]
+name = "pppixel-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "pppixel_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pppixel-studio"
+path = "src/main.rs"
+
+[dependencies]
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+glam = { workspace = true }
+notify = "7"
+pollster = "0.4"
+pppixel-core = { path = "../pppixel-core" }
+pppixel-gfx = { path = "../pppixel-gfx" }
+pppixel-player = { path = "../pppixel-player" }
+pppixel-script = { path = "../pppixel-script" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wgpu = { workspace = true }
+winit = "0.30"
