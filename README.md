@@ -1,5 +1,8 @@
 # PPPixel
 
+**English** | [简体中文](README_ZH.md)
+
+[![CI](https://github.com/DamianD1cky/pppixel/actions/workflows/ci.yml/badge.svg)](https://github.com/DamianD1cky/pppixel/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Pure%20Native-orange?logo=rust)](https://www.rust-lang.org/)
 [![wgpu](https://img.shields.io/badge/Renderer-wgpu%2024%20%2B%20Compute%20Voxel%20GI-blue)](https://wgpu.rs/)
 [![Scripting](https://img.shields.io/badge/Scripting-Sandboxed%20Luau-purple)](https://luau.org/)
