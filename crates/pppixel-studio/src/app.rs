@@ -19,7 +19,7 @@ use crate::export::{export_native_game_bundle, export_pppak_v2};
 use crate::hot_reload::HotReloadKind;
 use crate::session::{GizmoTool, PlayState, ReloadRecord, StudioSession};
 use crate::ui::draw_director_ui;
-use crate::ui::state::{ToastAction, ToastKind, UiAction, UiState};
+use crate::ui::state::{LeftTab, RenameTarget, ToastAction, ToastKind, UiAction, UiState};
 use crate::ui::theme::install_fonts_and_theme;
 
 struct ViewportTarget {
@@ -986,7 +986,9 @@ impl ApplicationHandler for StudioApp {
                             }
 
                             if code == KeyCode::Escape {
-                                if self.ui_state.show_cmd_palette {
+                                if self.ui_state.rename_target.is_some() {
+                                    self.ui_state.rename_target = None;
+                                } else if self.ui_state.show_cmd_palette {
                                     self.ui_state.show_cmd_palette = false;
                                 } else if self.ui_state.show_welcome {
                                     self.ui_state.show_welcome = false;
@@ -999,6 +1001,9 @@ impl ApplicationHandler for StudioApp {
                                 } else if self.session.play_state != PlayState::Editing {
                                     self.ui_state.queue(UiAction::StopPlay);
                                 }
+                            } else if code == KeyCode::F11 && !wants_keyboard {
+                                self.ui_state.toggle_zen_mode();
+                                return;
                             } else if !consumed
                                 && !wants_keyboard
                                 && self.session.play_state == PlayState::Editing
@@ -1009,8 +1014,69 @@ impl ApplicationHandler for StudioApp {
                                     }
                                     KeyCode::KeyE => self.session.gizmo_tool = GizmoTool::RotateY,
                                     KeyCode::KeyR => self.session.gizmo_tool = GizmoTool::Scale,
+                                    KeyCode::KeyT => {
+                                        self.session.gizmo_local_space =
+                                            !self.session.gizmo_local_space;
+                                    }
                                     KeyCode::KeyF => {
                                         self.ui_state.queue(UiAction::FocusSelected);
+                                    }
+                                    KeyCode::F2 => {
+                                        if let Some(eid) = self.session.world.selected_entity {
+                                            if let Some(ent) = self
+                                                .session
+                                                .world
+                                                .entities
+                                                .iter()
+                                                .find(|e| e.id == eid)
+                                            {
+                                                self.ui_state.left_panel_open = true;
+                                                self.ui_state.left_tab = LeftTab::Hierarchy;
+                                                self.ui_state.begin_rename(
+                                                    RenameTarget::Entity(eid),
+                                                    &ent.name.clone(),
+                                                );
+                                            }
+                                        } else if let Some(lid) = self.session.world.selected_light {
+                                            if let Some(light) = self
+                                                .session
+                                                .world
+                                                .lights
+                                                .iter()
+                                                .find(|l| l.id == lid)
+                                            {
+                                                self.ui_state.left_panel_open = true;
+                                                self.ui_state.left_tab = LeftTab::Hierarchy;
+                                                self.ui_state.begin_rename(
+                                                    RenameTarget::Light(lid),
+                                                    &light.name.clone(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                                        let order = &self.ui_state.visible_entity_order;
+                                        if !order.is_empty() {
+                                            let next_id = match self.session.world.selected_entity {
+                                                Some(cur) => {
+                                                    if let Some(pos) =
+                                                        order.iter().position(|&id| id == cur)
+                                                    {
+                                                        if code == KeyCode::ArrowDown {
+                                                            order[(pos + 1) % order.len()]
+                                                        } else {
+                                                            order[(pos + order.len() - 1)
+                                                                % order.len()]
+                                                        }
+                                                    } else {
+                                                        order[0]
+                                                    }
+                                                }
+                                                None => order[0],
+                                            };
+                                            self.session.world.selected_entity = Some(next_id);
+                                            self.session.world.selected_light = None;
+                                        }
                                     }
                                     KeyCode::Delete | KeyCode::Backspace => {
                                         self.session.delete_selected()

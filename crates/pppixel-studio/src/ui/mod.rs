@@ -1,3 +1,4 @@
+pub mod bottom_dock;
 pub mod hierarchy;
 pub mod inspector;
 pub mod overlays;
@@ -9,6 +10,7 @@ pub mod widgets;
 
 use crate::session::StudioSession;
 
+use self::bottom_dock::draw_bottom_dock;
 use self::hierarchy::draw_hierarchy_panel;
 use self::inspector::draw_inspector_panel;
 use self::overlays::{draw_all_modals, draw_bottom_status_bar};
@@ -30,6 +32,7 @@ pub fn draw_director_ui(
 ) {
     draw_topbar(ctx, session, ui_state);
     draw_bottom_status_bar(ctx, session, ui_state, backend_name, fps);
+    draw_bottom_dock(ctx, session, ui_state);
     draw_hierarchy_panel(ctx, session, ui_state);
     draw_inspector_panel(ctx, session, ui_state);
     draw_viewport(

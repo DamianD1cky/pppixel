@@ -4,27 +4,57 @@ use pppixel_core::{DebugView, VoxelPrefab};
 
 use crate::session::{GizmoTool, PlayState, StudioSession};
 
-use super::state::{ToastKind, UiAction, UiState};
+use super::state::{BottomDockTab, ToastKind, UiAction, UiState};
 use super::theme::{mod_key_prefix, Palette};
 
 pub fn draw_bottom_status_bar(
     ctx: &egui::Context,
     session: &StudioSession,
-    ui_state: &UiState,
+    ui_state: &mut UiState,
     backend_name: &str,
     fps: f32,
 ) {
     let frame = Frame::new()
         .fill(Palette::BG_TOPBAR)
         .stroke(Stroke::new(1.0_f32, Palette::BORDER_SUBTLE))
-        .inner_margin(Margin::symmetric(12, 4));
+        .inner_margin(Margin::symmetric(10, 4));
 
     egui::TopBottomPanel::bottom("director_status_bar")
-        .exact_height(28.0)
+        .exact_height(30.0)
         .frame(frame)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // LEFT: Godot-style Bottom Dock toggle tabs (0 viewport cost when collapsed)
+                let vox_count = session.available_vox_assets.len();
+                let reload_count = session.reload_log.len();
+                draw_dock_tab_btn(
+                    ui,
+                    ui_state.bottom_dock_tab == Some(BottomDockTab::Assets),
+                    icons::CUBE,
+                    &format!("资产库 ({vox_count})"),
+                    "展开 / 收起底部 VOX 资产库网格",
+                    || ui_state.toggle_bottom_dock(BottomDockTab::Assets),
+                );
+                draw_dock_tab_btn(
+                    ui,
+                    ui_state.bottom_dock_tab == Some(BottomDockTab::ReloadLog),
+                    icons::LIGHTNING,
+                    &format!("热更新 ({reload_count})"),
+                    "展开 / 收起 AI 与磁盘热更新流水",
+                    || ui_state.toggle_bottom_dock(BottomDockTab::ReloadLog),
+                );
+                draw_dock_tab_btn(
+                    ui,
+                    ui_state.bottom_dock_tab == Some(BottomDockTab::Script),
+                    icons::CODE,
+                    "Luau 脚本",
+                    "展开 / 收起主 Luau 脚本预览",
+                    || ui_state.toggle_bottom_dock(BottomDockTab::Script),
+                );
+
+                ui.separator();
 
                 // Dynamic Blender-style context action hints
                 if session.play_state != PlayState::Editing {
@@ -33,7 +63,10 @@ pub fn draw_bottom_status_bar(
                     hint_badge(ui, "Esc", "停止试玩并无损回滚");
                 } else if let Some(axis) = ui_state.active_gizmo_axis {
                     let mode = match session.gizmo_tool {
-                        GizmoTool::Translate => format!("沿 {axis:?} 轴移动"),
+                        GizmoTool::Translate => format!(
+                            "沿 {axis:?} {}移动",
+                            if session.gizmo_local_space { "局部" } else { "世界" }
+                        ),
                         GizmoTool::RotateY => "旋转朝向".to_string(),
                         GizmoTool::Scale => "调整缩放".to_string(),
                     };
@@ -44,6 +77,7 @@ pub fn draw_bottom_status_bar(
                             .size(11.5),
                     );
                     hint_badge(ui, "Shift", "0.25× 精细微调");
+                    hint_badge(ui, "右键 / Esc", "取消变换");
                     if session.gizmo_snap {
                         hint_badge(ui, "Snap", "已开启网格吸附");
                     }
@@ -52,10 +86,11 @@ pub fn draw_bottom_status_bar(
                 {
                     let mk = mod_key_prefix();
                     hint_badge(ui, "W/E/R", "移动/旋转/缩放");
+                    hint_badge(ui, "T", if session.gizmo_local_space { "局部坐标" } else { "世界坐标" });
+                    hint_badge(ui, "F2", "重命名");
                     hint_badge(ui, "F", "聚焦镜头");
                     hint_badge(ui, &format!("{mk}D"), "复制");
                     hint_badge(ui, "Del", "删除");
-                    hint_badge(ui, &format!("{mk}Z"), "撤销");
                 } else {
                     let mk = mod_key_prefix();
                     hint_badge(ui, "左键", "选中物体");
@@ -66,7 +101,21 @@ pub fn draw_bottom_status_bar(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    // One-click Zen / Focus Viewport toggle (Shift+F11 / F11)
+                    let zen = ui_state.is_zen_mode();
+                    draw_dock_tab_btn(
+                        ui,
+                        zen,
+                        if zen { icons::CORNERS_IN } else { icons::CORNERS_OUT },
+                        if zen { "退出专注" } else { "专注视口" },
+                        "一键折叠/恢复左右与底部面板，最大化 3D 视口 (F11 / Shift+F11)",
+                        || ui_state.toggle_zen_mode(),
+                    );
+
+                    ui.separator();
+
                     let short_gpu = short_backend_label(backend_name);
                     ui.label(
                         RichText::new(short_gpu)
@@ -101,6 +150,43 @@ pub fn draw_bottom_status_bar(
                 });
             });
         });
+}
+
+fn draw_dock_tab_btn(
+    ui: &mut egui::Ui,
+    active: bool,
+    icon: &str,
+    label: &str,
+    tooltip: &str,
+    on_click: impl FnOnce(),
+) {
+    let fill = if active {
+        Color32::from_rgba_unmultiplied(76, 194, 255, 36)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, Palette::ACCENT)
+    } else {
+        Stroke::new(1.0_f32, Color32::TRANSPARENT)
+    };
+    let col = if active {
+        Palette::ACCENT
+    } else {
+        Palette::TEXT_SECONDARY
+    };
+    if ui
+        .add(
+            egui::Button::new(RichText::new(format!("{icon} {label}")).color(col).size(11.0))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(5)),
+        )
+        .on_hover_text(tooltip)
+        .clicked()
+    {
+        on_click();
+    }
 }
 
 fn hint_badge(ui: &mut egui::Ui, key: &str, desc: &str) {
@@ -164,6 +250,8 @@ enum CmdExec {
     SpawnPrefab(VoxelPrefab, &'static str),
     SpawnLight,
     SetDebugView(DebugView),
+    ToggleZenMode,
+    ToggleBottomDock(BottomDockTab),
     OpenNewProject,
     OpenAgentModal,
     OpenExportModal,
@@ -239,6 +327,34 @@ fn draw_command_palette(
             title: "复位默认镜头".into(),
             subtitle: "恢复等距视角与默认缩放".into(),
             exec: CmdExec::Action(UiAction::ResetCamera),
+        },
+        CmdEntry {
+            icon: icons::CORNERS_OUT,
+            category: "布局",
+            title: "切换专注视口模式 (Zen Mode · F11)".into(),
+            subtitle: "一键折叠/恢复左右面板与底部 Dock，最大化 3D 视口".into(),
+            exec: CmdExec::ToggleZenMode,
+        },
+        CmdEntry {
+            icon: icons::CUBE,
+            category: "布局",
+            title: "展开 / 收起底部 VOX 资产库".into(),
+            subtitle: "在底栏多列网格中浏览并放置 .vox 模型".into(),
+            exec: CmdExec::ToggleBottomDock(BottomDockTab::Assets),
+        },
+        CmdEntry {
+            icon: icons::LIGHTNING,
+            category: "布局",
+            title: "展开 / 收起底部热更新日志".into(),
+            subtitle: "查看 AI Agent 与磁盘文件的毫秒级热重载流水".into(),
+            exec: CmdExec::ToggleBottomDock(BottomDockTab::ReloadLog),
+        },
+        CmdEntry {
+            icon: icons::CODE,
+            category: "布局",
+            title: "展开 / 收起底部 Luau 脚本预览".into(),
+            subtitle: "查看工程主脚本内容并在文件管理器中定位".into(),
+            exec: CmdExec::ToggleBottomDock(BottomDockTab::Script),
         },
     ];
 
@@ -491,6 +607,8 @@ fn draw_command_palette(
             CmdExec::SetDebugView(view) => {
                 session.world.settings.debug_view = view;
             }
+            CmdExec::ToggleZenMode => ui_state.toggle_zen_mode(),
+            CmdExec::ToggleBottomDock(tab) => ui_state.toggle_bottom_dock(tab),
             CmdExec::OpenNewProject => ui_state.show_new_project_modal = true,
             CmdExec::OpenAgentModal => ui_state.show_agent_modal = true,
             CmdExec::OpenExportModal => ui_state.show_export_modal = true,

@@ -57,6 +57,205 @@ pub fn section_card<R>(
         .inner
 }
 
+/// Godot `EditorInspector`-style collapsible section with a 3px colored category accent bar.
+#[allow(clippy::too_many_arguments)]
+pub fn inspector_section(
+    ui: &mut Ui,
+    id_salt: &str,
+    accent_color: Color32,
+    icon: &str,
+    title: &str,
+    badge: Option<&str>,
+    default_open: bool,
+    force_open: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let id = ui.make_persistent_id(id_salt);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+    let is_open = force_open || state.is_open();
+
+    Frame::new()
+        .fill(Palette::BG_CARD)
+        .stroke(Stroke::new(1.0_f32, Palette::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(0, 0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let header_h = 28.0;
+            let (header_rect, header_resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), header_h), Sense::click());
+
+            let header_bg = if header_resp.hovered() {
+                Palette::BG_HOVER
+            } else {
+                Palette::BG_ELEVATED
+            };
+            let header_corner = if is_open {
+                CornerRadius {
+                    nw: 7,
+                    ne: 7,
+                    sw: 0,
+                    se: 0,
+                }
+            } else {
+                CornerRadius::same(7)
+            };
+            let painter = ui.painter();
+            painter.rect_filled(header_rect, header_corner, header_bg);
+
+            // 3px Godot-style category accent bar on the left edge
+            let accent_bar = Rect::from_min_size(
+                Pos2::new(header_rect.left() + 1.0, header_rect.top() + 4.0),
+                Vec2::new(3.0, header_h - 8.0),
+            );
+            painter.rect_filled(accent_bar, 1.5, accent_color);
+
+            let caret = if is_open {
+                icons::CARET_DOWN
+            } else {
+                icons::CARET_RIGHT
+            };
+            painter.text(
+                Pos2::new(header_rect.left() + 11.0, header_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                caret,
+                egui::FontId::proportional(11.0),
+                Palette::TEXT_MUTED,
+            );
+            painter.text(
+                Pos2::new(header_rect.left() + 26.0, header_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                icon,
+                egui::FontId::proportional(13.0),
+                accent_color,
+            );
+            painter.text(
+                Pos2::new(header_rect.left() + 44.0, header_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                title,
+                egui::FontId::proportional(12.2),
+                Palette::TEXT_PRIMARY,
+            );
+
+            if let Some(badge_text) = badge {
+                let galley = painter.layout_no_wrap(
+                    badge_text.to_string(),
+                    egui::FontId::monospace(10.0),
+                    Palette::TEXT_SECONDARY,
+                );
+                let pill_w = galley.size().x + 10.0;
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(header_rect.right() - pill_w - 8.0, header_rect.center().y - 8.5),
+                    Vec2::new(pill_w, 17.0),
+                );
+                painter.rect_filled(pill_rect, CornerRadius::same(4), Palette::BG_INPUT);
+                painter.galley(
+                    Pos2::new(pill_rect.left() + 5.0, pill_rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    Palette::TEXT_SECONDARY,
+                );
+            }
+
+            if header_resp.clicked() && !force_open {
+                state.toggle(ui);
+            }
+
+            if is_open {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        add_contents(ui);
+                    });
+            }
+        });
+    state.store(ui.ctx());
+}
+
+/// Small Godot-style `↺` revert-to-default icon button.
+pub fn revert_icon_button(ui: &mut Ui, tooltip: &str) -> bool {
+    ui.add_sized(
+        [18.0, 18.0],
+        egui::Button::new(
+            RichText::new(icons::ARROW_COUNTER_CLOCKWISE)
+                .color(Palette::ACCENT_AMBER)
+                .size(11.5),
+        )
+        .fill(Color32::from_rgba_unmultiplied(245, 176, 65, 24))
+        .stroke(Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(245, 176, 65, 90)))
+        .corner_radius(CornerRadius::same(4)),
+    )
+    .on_hover_text(tooltip)
+    .clicked()
+}
+
+/// Strict 2-column inspector property row with optional hover tooltip and `↺` revert button.
+/// Returns `true` if the user clicked the revert button.
+pub fn property_row(
+    ui: &mut Ui,
+    label: &str,
+    tooltip: Option<&str>,
+    is_modified: bool,
+    revert_tooltip: &str,
+    add_control: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut reverted = false;
+    let total_w = ui.available_width();
+    let label_w = (total_w * 0.33).clamp(74.0, 96.0);
+    let revert_slot_w = 20.0;
+    let control_w = (total_w - label_w - revert_slot_w - 10.0).max(80.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(label_w);
+                ui.set_max_width(label_w);
+                let text_col = if is_modified {
+                    Palette::TEXT_PRIMARY
+                } else {
+                    Palette::TEXT_SECONDARY
+                };
+                let lbl = ui.add(
+                    egui::Label::new(RichText::new(label).color(text_col).size(11.5)).truncate(),
+                );
+                if let Some(tip) = tooltip {
+                    lbl.on_hover_text(tip);
+                }
+            },
+        );
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(control_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(control_w);
+                ui.set_max_width(control_w);
+                ui.spacing_mut().slider_width = (control_w - 58.0).max(52.0);
+                add_control(ui);
+            },
+        );
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(revert_slot_w, 22.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(revert_slot_w);
+                if is_modified && revert_icon_button(ui, revert_tooltip) {
+                    reverted = true;
+                }
+            },
+        );
+    });
+    reverted
+}
+
 pub fn pill_toggle(
     ui: &mut Ui,
     active: bool,

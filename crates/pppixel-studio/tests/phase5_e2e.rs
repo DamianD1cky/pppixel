@@ -17,7 +17,7 @@ use pppixel_script::{
 use pppixel_studio::{
     ui::{
         draw_director_ui,
-        state::{ToastKind, UiState},
+        state::{BottomDockTab, HierarchyFilter, RenameTarget, ToastKind, UiState},
         theme::install_fonts_and_theme,
     },
     export_native_game_bundle, export_pppak_v2, GizmoAxis, GizmoTool, HotReloadKind, PlayState,
@@ -321,6 +321,62 @@ fn studio_new_ui_undo_redo_create_project_and_headless_layout() {
     });
     assert!(!out3.shapes.is_empty());
     session.stop_play_mode();
+
+    // Pass 4: Godot-style Hierarchy tree + Inspector filter + Bottom Dock tabs + Zen Mode
+    let parent_id = session.world.entities[0].id;
+    let child_id = session
+        .spawn_child_prefab(parent_id, pppixel_core::VoxelPrefab::Crystal)
+        .expect("spawn child prefab");
+    ui_state.left_panel_open = true;
+    ui_state.right_panel_open = true;
+    ui_state.hierarchy_filter = HierarchyFilter::All;
+    ui_state.begin_rename(RenameTarget::Entity(child_id), "CrystalChild");
+    ui_state.inspector_filter = "缩放".to_string();
+
+    for tab in [
+        BottomDockTab::Assets,
+        BottomDockTab::ReloadLog,
+        BottomDockTab::Script,
+    ] {
+        ui_state.bottom_dock_tab = Some(tab);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1460.0, 880.0),
+                )),
+                ..Default::default()
+            },
+            |c| {
+                draw_director_ui(
+                    c,
+                    &mut session,
+                    &mut ui_state,
+                    &mut desired_vp,
+                    egui::TextureId::Managed(0),
+                    960,
+                    540,
+                    "Metal (Apple M3)",
+                    60.0,
+                );
+            },
+        );
+        assert!(!out.shapes.is_empty());
+    }
+    assert!(
+        ui_state.visible_entity_order.contains(&parent_id)
+            && ui_state.visible_entity_order.contains(&child_id),
+        "Visible tree order must include parent and nested child"
+    );
+
+    // Zen mode toggles panels off and restores exact layout state
+    assert!(!ui_state.is_zen_mode());
+    ui_state.toggle_zen_mode();
+    assert!(ui_state.is_zen_mode());
+    assert!(!ui_state.left_panel_open && !ui_state.right_panel_open && ui_state.bottom_dock_tab.is_none());
+    ui_state.toggle_zen_mode();
+    assert!(!ui_state.is_zen_mode());
+    assert!(ui_state.left_panel_open && ui_state.right_panel_open && ui_state.bottom_dock_tab == Some(BottomDockTab::Script));
 
     let _ = fs::remove_dir_all(&root);
 }

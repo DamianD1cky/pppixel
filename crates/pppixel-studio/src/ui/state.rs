@@ -1,7 +1,10 @@
+use std::collections::HashSet;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use pppixel_core::World;
+use serde::{Deserialize, Serialize};
 
 use crate::session::{GizmoAxis, PlayState, StudioSession};
 
@@ -11,6 +14,105 @@ pub enum LeftTab {
     Assets,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HierarchyFilter {
+    All,
+    Vox,
+    Prefab,
+    Lights,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BottomDockTab {
+    Assets,
+    ReloadLog,
+    Script,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameTarget {
+    Entity(u32),
+    Light(u32),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioLayoutPrefs {
+    pub left_panel_open: bool,
+    pub right_panel_open: bool,
+    pub left_panel_width: f32,
+    pub right_panel_width: f32,
+    pub bottom_dock_height: f32,
+    pub bottom_dock_tab: Option<BottomDockTab>,
+}
+
+impl Default for StudioLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            left_panel_open: true,
+            right_panel_open: true,
+            left_panel_width: 244.0,
+            right_panel_width: 300.0,
+            bottom_dock_height: 196.0,
+            bottom_dock_tab: None,
+        }
+    }
+}
+
+impl StudioLayoutPrefs {
+    fn prefs_path() -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME")?;
+            Some(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("pppixel")
+                    .join("studio_layout.json"),
+            )
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("USERPROFILE"))?;
+            Some(PathBuf::from(base).join("pppixel").join("studio_layout.json"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            Some(base.join("pppixel").join("studio_layout.json"))
+        }
+    }
+
+    pub fn load_or_default() -> Self {
+        let Some(path) = Self::prefs_path() else {
+            return Self::default();
+        };
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(|mut p| {
+                p.left_panel_width = p.left_panel_width.clamp(190.0, 380.0);
+                p.right_panel_width = p.right_panel_width.clamp(256.0, 440.0);
+                p.bottom_dock_height = p.bottom_dock_height.clamp(120.0, 380.0);
+                p
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn save_best_effort(&self) {
+        let Some(path) = Self::prefs_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let _ = fs::write(path, bytes);
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
@@ -96,8 +198,22 @@ pub enum UiAction {
 pub struct UiState {
     pub left_panel_open: bool,
     pub right_panel_open: bool,
+    pub left_panel_width: f32,
+    pub right_panel_width: f32,
+    pub bottom_dock_tab: Option<BottomDockTab>,
+    pub bottom_dock_height: f32,
+    pub bottom_asset_query: String,
+    pub zen_mode_saved: Option<(bool, bool, Option<BottomDockTab>)>,
     pub left_tab: LeftTab,
     pub search_query: String,
+    pub hierarchy_filter: HierarchyFilter,
+    pub collapsed_entities: HashSet<u32>,
+    pub dragging_entity_id: Option<u32>,
+    pub rename_target: Option<RenameTarget>,
+    pub rename_buffer: String,
+    pub rename_focus_requested: bool,
+    pub visible_entity_order: Vec<u32>,
+    pub inspector_filter: String,
     pub show_welcome: bool,
     pub show_new_project_modal: bool,
     pub new_project_name: String,
@@ -115,8 +231,11 @@ pub struct UiState {
     pub gizmo_drag_start_pos: [f32; 3],
     pub gizmo_drag_start_yaw: f32,
     pub gizmo_drag_start_scale: f32,
+    pub gizmo_drag_last_hit: Option<glam::Vec3>,
     pub gizmo_drag_accum_world: glam::Vec3,
     pub gizmo_drag_accum_px: [f32; 2],
+    pub gizmo_drag_canceled: bool,
+    pub last_pick_screen_pos: Option<egui::Pos2>,
     pub inspector_edit_snapshot: Option<(String, World)>,
     pub camera_anim: Option<CameraAnim>,
     pub toasts: Vec<ToastItem>,
@@ -128,11 +247,26 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(show_welcome: bool) -> Self {
+        let prefs = StudioLayoutPrefs::load_or_default();
         Self {
-            left_panel_open: true,
-            right_panel_open: true,
+            left_panel_open: prefs.left_panel_open,
+            right_panel_open: prefs.right_panel_open,
+            left_panel_width: prefs.left_panel_width,
+            right_panel_width: prefs.right_panel_width,
+            bottom_dock_tab: prefs.bottom_dock_tab,
+            bottom_dock_height: prefs.bottom_dock_height,
+            bottom_asset_query: String::new(),
+            zen_mode_saved: None,
             left_tab: LeftTab::Hierarchy,
             search_query: String::new(),
+            hierarchy_filter: HierarchyFilter::All,
+            collapsed_entities: HashSet::new(),
+            dragging_entity_id: None,
+            rename_target: None,
+            rename_buffer: String::new(),
+            rename_focus_requested: false,
+            visible_entity_order: Vec::new(),
+            inspector_filter: String::new(),
             show_welcome,
             show_new_project_modal: false,
             new_project_name: "my_voxel_game".to_string(),
@@ -150,8 +284,11 @@ impl UiState {
             gizmo_drag_start_pos: [0.0; 3],
             gizmo_drag_start_yaw: 0.0,
             gizmo_drag_start_scale: 1.0,
+            gizmo_drag_last_hit: None,
             gizmo_drag_accum_world: glam::Vec3::ZERO,
             gizmo_drag_accum_px: [0.0; 2],
+            gizmo_drag_canceled: false,
+            last_pick_screen_pos: None,
             inspector_edit_snapshot: None,
             camera_anim: None,
             toasts: Vec::new(),
@@ -160,6 +297,60 @@ impl UiState {
             last_export_summary: None,
             pending_actions: Vec::new(),
         }
+    }
+
+    pub fn is_zen_mode(&self) -> bool {
+        !self.left_panel_open && !self.right_panel_open && self.bottom_dock_tab.is_none()
+    }
+
+    pub fn toggle_zen_mode(&mut self) {
+        if self.is_zen_mode() {
+            if let Some((l, r, b)) = self.zen_mode_saved.take() {
+                self.left_panel_open = l;
+                self.right_panel_open = r;
+                self.bottom_dock_tab = b;
+            } else {
+                self.left_panel_open = true;
+                self.right_panel_open = true;
+            }
+        } else {
+            self.zen_mode_saved = Some((
+                self.left_panel_open,
+                self.right_panel_open,
+                self.bottom_dock_tab,
+            ));
+            self.left_panel_open = false;
+            self.right_panel_open = false;
+            self.bottom_dock_tab = None;
+        }
+        self.save_layout_prefs();
+    }
+
+    pub fn toggle_bottom_dock(&mut self, tab: BottomDockTab) {
+        if self.bottom_dock_tab == Some(tab) {
+            self.bottom_dock_tab = None;
+        } else {
+            self.bottom_dock_tab = Some(tab);
+        }
+        self.save_layout_prefs();
+    }
+
+    pub fn begin_rename(&mut self, target: RenameTarget, current_name: &str) {
+        self.rename_target = Some(target);
+        self.rename_buffer = current_name.to_string();
+        self.rename_focus_requested = true;
+    }
+
+    pub fn save_layout_prefs(&self) {
+        let prefs = StudioLayoutPrefs {
+            left_panel_open: self.left_panel_open,
+            right_panel_open: self.right_panel_open,
+            left_panel_width: self.left_panel_width,
+            right_panel_width: self.right_panel_width,
+            bottom_dock_height: self.bottom_dock_height,
+            bottom_dock_tab: self.bottom_dock_tab,
+        };
+        prefs.save_best_effort();
     }
 
     pub fn queue(&mut self, action: UiAction) {
