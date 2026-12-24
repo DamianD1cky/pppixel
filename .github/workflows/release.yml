@@ -55,12 +55,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
-        run: |
-          cargo build --release \
-            --bin pppixel \
-            --bin pppixeld \
-            --bin pppixel-player \
-            --bin pppixel-studio
+        run: cargo build --release --bin pppixel --bin pppixeld --bin pppixel-player --bin pppixel-studio
 
       - name: Package Unix archive (.tar.gz)
         if: runner.os != 'Windows'
@@ -90,13 +85,9 @@ jobs:
           $target = "${{ matrix.target }}"
           $pkg = "pppixel-$tag-$target"
           New-Item -ItemType Directory -Force -Path $pkg, "release-artifacts" | Out-Null
-          Copy-Item `
-            "target/release/pppixel.exe", `
-            "target/release/pppixeld.exe", `
-            "target/release/pppixel-player.exe", `
-            "target/release/pppixel-studio.exe" `
-            -Destination $pkg
-          Copy-Item "README.md", "README_ZH.md", "LICENSE" -Destination $pkg
+          $bins = @("target/release/pppixel.exe", "target/release/pppixeld.exe", "target/release/pppixel-player.exe", "target/release/pppixel-studio.exe")
+          Copy-Item -Path $bins -Destination $pkg
+          Copy-Item -Path @("README.md", "README_ZH.md", "LICENSE") -Destination $pkg
           Copy-Item -Recurse "skills" -Destination "$pkg/skills"
           Compress-Archive -Path $pkg -DestinationPath "release-artifacts/$pkg.zip" -Force
           Get-Item "release-artifacts/$pkg.zip"
