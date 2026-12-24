@@ -1755,8 +1755,9 @@ impl PixelRenderer {
         }
 
         // PASS 3: Forward Translucent, 2D Sprites & 3D Gizmo Overlays (W x H, read-only depth)
-        let has_gpu_particles =
-            GpuParticlePass::has_gpu_emitters(world) && self.gpu_particles.active_count() > 0;
+        let has_gpu_particles = world.settings.debug_view == pppixel_core::DebugView::Lit
+            && GpuParticlePass::has_gpu_emitters(world)
+            && self.gpu_particles.active_count() > 0;
         if sprite_vert_count > 0
             || overlay_vert_count > 0
             || alpha_vert_count > 0

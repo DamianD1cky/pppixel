@@ -361,17 +361,20 @@ fn fs_resolve(input: FullscreenOut) -> ResolveFragOut {
     let night = res.sun_dir_night.w;
     let sun_dir = normalize(res.sun_dir_night.xyz);
     let ndl = max(dot(nrm, sun_dir), 0.0) * dda_sun_vis;
-    let hemi = mix(0.28, 0.48, nrm.y * 0.5 + 0.5) * mix(1.0, 0.34, night);
-    let sun_weight = mix(0.62, 0.22, night);
+    let hemi = mix(0.24, 0.42, nrm.y * 0.5 + 0.5) * mix(1.0, 0.30, night);
+    let sun_weight = mix(0.48, 0.16, night);
 
     var point_luma = 0.0;
     var point_tint = vec3<f32>(0.0);
     var wet_spec_luma = 0.0;
     var wet_spec_color = vec3<f32>(0.0);
     let is_liquid = ((primary.flags & 0x06u) != 0u);
-    let micro_cell = floor(world_pos.xz * 16.0);
-    let micro_rnd = hash22(micro_cell);
-    let micro_n = normalize(nrm + vec3<f32>((micro_rnd.x - 0.5) * 0.32, 0.0, (micro_rnd.y - 0.5) * 0.32));
+    let is_top_surface = nrm.y > 0.5;
+    let puddle_wave = vec2<f32>(
+        sin(world_pos.x * 2.2 + world_pos.z * 1.1) * 0.035,
+        cos(world_pos.z * 2.1 - world_pos.x * 1.3) * 0.035
+    );
+    let puddle_n = normalize(nrm + vec3<f32>(puddle_wave.x, 0.0, puddle_wave.y));
     let light_count = min(i32(res.screen_params.z + 0.5), 16);
     for (var i: i32 = 0; i < 16; i = i + 1) {
         if (i >= light_count) {
@@ -391,43 +394,51 @@ fn fs_resolve(input: FullscreenOut) -> ResolveFragOut {
                 cone = smoothstep(lout_wet.x, ldir_in.w, cos_ang);
             }
             let atten = 1.0 - dist / lp.w;
-            let contrib = atten * atten * cone * lc.w * max(dot(nrm, ldir), 0.18) * (0.55 + night * 0.75);
-            point_luma = point_luma + contrib * 0.42;
+            let contrib = atten * atten * cone * lc.w * max(dot(nrm, ldir), 0.18) * (0.38 + night * 0.68);
+            point_luma = point_luma + contrib * 0.36;
             point_tint = point_tint + lc.rgb * contrib;
-            if (!is_liquid && wetness > 0.05 && cone > 0.001) {
+            if (!is_liquid && is_top_surface && wetness > 0.05 && cone > 0.001) {
                 let half_v = normalize(ldir + view_dir);
-                let ndh = max(dot(micro_n, half_v), 0.0);
-                let spec_raw = pow(ndh, 16.0);
-                let broken = step(0.28, spec_raw) * 0.6 + spec_raw * 0.4 + 0.18 * wetness * max(dot(nrm, ldir), 0.0);
-                let wspec = broken * wetness * atten * cone * lc.w * max(lout_wet.y, 0.0);
-                wet_spec_luma = wet_spec_luma + wspec * 0.45;
-                wet_spec_color = wet_spec_color + lc.rgb * wspec * 0.72;
+                let ndh = max(dot(puddle_n, half_v), 0.0);
+                let spec_tight = pow(ndh, 20.0);
+                let spec_halo = smoothstep(0.62, 0.92, ndh) * 0.32 + 0.16 * max(dot(nrm, ldir), 0.0);
+                let wspec = (spec_tight * 0.85 + spec_halo) * wetness * atten * atten * cone * lc.w * max(lout_wet.y, 0.0);
+                wet_spec_luma = wet_spec_luma + wspec * 0.34;
+                wet_spec_color = wet_spec_color + lc.rgb * wspec * 0.38;
             }
         }
     }
 
+    let point_luma_c = point_luma / (1.0 + point_luma * 0.85);
+    let point_tint_c = point_tint / (vec3<f32>(1.0) + point_tint * 1.35);
+    let wet_luma_c = wet_spec_luma / (1.0 + wet_spec_luma * 0.75);
+    let wet_col_raw = wet_spec_color / (vec3<f32>(1.0) + wet_spec_color * 1.35);
+    let wet_col_stepped = wet_col_raw * 0.48;
+
     let gi_luma = dot(gi_radiance, vec3<f32>(0.299, 0.587, 0.114));
-    let ao_factor = mix(0.55, 1.0, primary.cavity_ao);
-    var shade = (hemi * ao_factor + ndl * sun_weight + gi_luma * 0.45 * ao_factor + point_luma + wet_spec_luma);
+    let gi_luma_c = gi_luma / (1.0 + gi_luma * 0.6);
+    let ao_factor = mix(0.58, 1.0, primary.cavity_ao);
+    var shade = hemi * ao_factor + ndl * sun_weight + gi_luma_c * 0.28 * ao_factor + point_luma_c + wet_luma_c;
 
     // Feature emphasis (convex edge highlight / concave crease darken)
     let ramp_steps = max(res.compression1.z, 2.0);
     let step_delta = 1.0 / ramp_steps;
     if (is_convex && !is_concave) {
-        shade = shade + res.compression0.z * step_delta * 0.65;
+        shade = shade + res.compression0.z * step_delta * 0.55;
     }
     if (is_concave) {
-        shade = shade - res.compression0.w * step_delta * 0.75;
+        shade = shade - res.compression0.w * step_delta * 0.65;
     }
 
     // Metal specular accent
     if (primary.mat_type == 1u) {
-        shade = shade + pow(max(ndl, 0.0), 3.0) * 0.25;
+        shade = shade + pow(max(ndl, 0.0), 3.0) * 0.22;
     }
 
     // Emissive shadow exemption
     let emissive_f = f32(primary.emissive_5b) / 31.0;
-    if (emissive_f > 0.01 || primary.mat_type == 3u) {
+    let is_water_flag = (primary.flags & 0x02u) != 0u;
+    if (!is_water_flag && (emissive_f > 0.01 || primary.mat_type == 3u)) {
         shade = max(shade, 0.78 + emissive_f * 0.22);
     }
 
@@ -440,13 +451,15 @@ fn fs_resolve(input: FullscreenOut) -> ResolveFragOut {
 
     // Apply subtle Voxel GI + point-light chromatic bleed on non-emissive surfaces
     if (emissive_f < 0.05 && primary.mat_type != 3u) {
-        let bleed = gi_radiance * 0.28 + point_tint * 0.14;
+        let gi_col_c = gi_radiance / (vec3<f32>(1.0) + gi_radiance * 0.8);
+        let bleed = gi_col_c * 0.14 + point_tint_c * 0.22;
         color = clamp(color + color * bleed, vec3<f32>(0.0), vec3<f32>(1.0));
-        if (!is_liquid && wetness > 0.05) {
-            color = clamp(color * mix(1.0, 0.88, wetness * 0.4) + wet_spec_color, vec3<f32>(0.0), vec3<f32>(1.0));
+        if (!is_liquid && is_top_surface && wetness > 0.05) {
+            let damp_darken = mix(1.0, 0.86, wetness * 0.45);
+            color = clamp(color * damp_darken + wet_col_stepped, vec3<f32>(0.0), vec3<f32>(1.0));
         }
     } else {
-        color = clamp(color * (1.0 + emissive_f * 0.22), vec3<f32>(0.0), vec3<f32>(1.0));
+        color = clamp(color * (1.0 + emissive_f * 0.18), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // Water / lava shading: V4 analytic reactive surface when water_enabled > 0.5, else V3 legacy
@@ -463,13 +476,79 @@ fn fs_resolve(input: FullscreenOut) -> ResolveFragOut {
             let n_water = normalize(vec3<f32>(h_xm - h_xp, 2.0 * eps, h_zm - h_zp));
             let wave_h = h_c - res.fog_color_pad.w;
 
-            let shallow = clamp(1.0 - shore_dist * 1.4, 0.0, 1.0);
-            let caust_p = floor(world_pos.xz * 6.0) / 6.0 + n_water.xz * 0.35;
-            let caust = voronoi_caustics(caust_p * 2.4, t) * shallow * res.water_params.y;
+            let shore_lin = textureSampleLevel(
+                tile_surface_tex,
+                linear_sampler,
+                clamp(tm_uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+                0.0
+            ).b;
+            let shore_dist_m = select(8.0, shore_lin * 8.0, in_tm);
+            let edge_dist = max(shore_dist_m - 0.5, 0.0);
+
+            let tod = clamp(res.atmosphere_params.x, 0.0, 1.0);
+            let shallow = clamp(1.0 - edge_dist / 2.1, 0.0, 1.0);
+            let slope_mag = length(n_water.xz);
+
+            let day_deep = vec3<f32>(0.09, 0.29, 0.52);
+            let day_mid  = vec3<f32>(0.15, 0.46, 0.69);
+            let day_shal = vec3<f32>(0.26, 0.65, 0.79);
+            let day_hi   = vec3<f32>(0.62, 0.90, 0.96);
+
+            let dusk_deep = vec3<f32>(0.08, 0.17, 0.34);
+            let dusk_mid  = vec3<f32>(0.15, 0.31, 0.50);
+            let dusk_shal = vec3<f32>(0.26, 0.48, 0.62);
+            let dusk_hi   = vec3<f32>(0.58, 0.76, 0.86);
+
+            let night_deep = vec3<f32>(0.03, 0.07, 0.16);
+            let night_mid  = vec3<f32>(0.06, 0.14, 0.27);
+            let night_shal = vec3<f32>(0.11, 0.24, 0.39);
+            let night_hi   = vec3<f32>(0.28, 0.49, 0.67);
+
+            var c_deep = day_deep;
+            var c_mid = day_mid;
+            var c_shal = day_shal;
+            var c_hi = day_hi;
+            if (tod <= 0.5) {
+                let k = tod * 2.0;
+                c_deep = mix(day_deep, dusk_deep, k);
+                c_mid = mix(day_mid, dusk_mid, k);
+                c_shal = mix(day_shal, dusk_shal, k);
+                c_hi = mix(day_hi, dusk_hi, k);
+            } else {
+                let k = (tod - 0.5) * 2.0;
+                c_deep = mix(dusk_deep, night_deep, k);
+                c_mid = mix(dusk_mid, night_mid, k);
+                c_shal = mix(dusk_shal, night_shal, k);
+                c_hi = mix(dusk_hi, night_hi, k);
+            }
+
+            let sun_tint = mix(0.86, 1.0, dda_sun_vis);
+            let band_val = clamp(shallow * 0.92 + wave_h * 0.65, 0.0, 1.0);
+            let q_band = floor(clamp(band_val + (bayer4(px) - 0.5) * 0.08, 0.0, 0.999) * 3.0);
+            var water_col = c_deep;
+            if (q_band >= 2.0) {
+                water_col = c_shal;
+            } else if (q_band >= 1.0) {
+                water_col = c_mid;
+            }
+            water_col = water_col * sun_tint;
+
+            // Crisp shallow caustic filaments + sparse organic pixel-art wave glints
+            let caust_p = floor(world_pos.xz * 6.0) / 6.0 + n_water.xz * 0.25;
+            let caust_raw = voronoi_caustics(caust_p * 1.8, t);
+            let caust_mask = step(0.78, caust_raw) * smoothstep(0.42, 0.88, shallow) * clamp(res.water_params.y, 0.0, 1.2);
+            let wp_q = floor(world_pos.xz * 9.0) / 9.0;
+            let w_a = sin(wp_q.x * 3.2 + wp_q.y * 1.6 + t * 1.9);
+            let w_b = cos(wp_q.x * 1.7 - wp_q.y * 3.4 - t * 1.4);
+            let glint_val = (w_a * w_b) * 0.5 + 0.5 + wave_h * 1.35 + slope_mag * 0.10;
+            let glint_mask = step(0.93, glint_val) * (1.0 - shallow * 0.25);
+            water_col = mix(water_col, c_hi, clamp(caust_mask * 0.34 + glint_mask * 0.48, 0.0, 0.54));
 
             let foam_w = max(res.gerstner_extra[0].z, 0.08);
-            let foam_mask = step(shore_dist, foam_w + wave_h * 0.45);
-            let crest = smoothstep(0.02, 0.08, wave_h + max(dot(n_water, sun_dir) - 0.72, 0.0) * 0.15);
+            let foam_wobble = sin(world_pos.x * 5.2 + world_pos.z * 3.4 - t * 2.2) * 0.035;
+            let foam_mask = step(edge_dist, foam_w * 0.50 + wave_h * 0.55 + foam_wobble);
+            let foam_tint = mix(vec3<f32>(0.88, 0.96, 1.0), vec3<f32>(0.34, 0.52, 0.70), night * 0.85);
+            water_col = mix(water_col, foam_tint, foam_mask * 0.72);
 
             var refl_col = vec3<f32>(0.0);
             let v_scale = max(res.water_params.z, 0.15);
@@ -483,21 +562,28 @@ fn fs_resolve(input: FullscreenOut) -> ResolveFragOut {
                     continue;
                 }
                 let lc = res.light_col_int[li];
+                let ldir_in = res.light_dir_inner[li];
+                let lout_wet = res.light_outer_wet[li];
                 let rel_xz = world_pos.xz - lp.xz;
-                let rx = rel_xz.x + n_water.x * 1.6;
-                let rz = rel_xz.y * v_scale + n_water.z * 1.6;
+                var w_cone = 1.0;
+                if (ldir_in.w > -1.5) {
+                    let to_surf = normalize(vec3<f32>(rel_xz.x, res.fog_color_pad.w - lp.y, rel_xz.y));
+                    w_cone = smoothstep(lout_wet.x, ldir_in.w, dot(to_surf, normalize(ldir_in.xyz)));
+                }
+                let row_wobble = sin(f32(px.y) * 0.95 + wave_h * 18.0 - t * 2.8) * 0.10;
+                let rx = rel_xz.x + n_water.x * 1.1 + row_wobble;
+                let rz = rel_xz.y * v_scale + n_water.z * 1.0;
                 let r_dist = length(vec2<f32>(rx, rz));
-                let col_w = max(lp.w * 0.22, 0.35);
-                let beam = exp(-(rx * rx) / (col_w * col_w)) * max(1.0 - r_dist / max(lp.w * 1.5, 1.0), 0.0);
-                let slice = step(0.25, hash21(vec2<f32>(floor(world_pos.z * 10.0), floor(n_water.x * 8.0 + t * 2.0)))) * 0.55 + 0.45;
-                refl_col = refl_col + lc.rgb * lc.w * beam * slice * refl_int;
+                let col_w = clamp(lp.w * 0.075, 0.22, 0.48);
+                let radial_fade = pow(max(1.0 - r_dist / max(lp.w * 0.95, 1.0), 0.0), 1.35);
+                let shimmer = 0.74 + 0.26 * sin(f32(px.y) * 1.15 + wave_h * 16.0 - t * 2.8);
+                let beam_raw = exp(-(rx * rx) / (col_w * col_w)) * radial_fade * shimmer;
+                let beam_stepped = (step(0.18, beam_raw) * 0.45 + step(0.48, beam_raw) * 0.55);
+                let pool_glow = exp(-(r_dist * r_dist) / max(lp.w * lp.w * 0.12, 0.35)) * 0.34;
+                refl_col = refl_col + lc.rgb * lc.w * w_cone * (beam_stepped * 0.50 + pool_glow) * refl_int * 0.44;
             }
-
-            let w_shade = clamp(final_shade + wave_h * 3.5 + caust * 0.45 + crest * 0.18, 0.0, 1.0);
-            let q_water = sample_palette_lut(primary.ramp_id, clamp(w_shade + (bayer4(px) - 0.5) / ramp_steps, 0.0, 1.0));
-            color = mix(q_water, vec3<f32>(0.76, 0.96, 1.0), clamp(caust * 0.4 + crest * 0.25, 0.0, 0.65));
-            color = mix(color, vec3<f32>(0.88, 0.96, 1.0), foam_mask * 0.55);
-            color = clamp(color + refl_col, vec3<f32>(0.0), vec3<f32>(1.0));
+            refl_col = refl_col / (vec3<f32>(1.0) + refl_col * 0.85);
+            color = clamp(water_col + refl_col, vec3<f32>(0.0), vec3<f32>(1.0));
         } else {
             let wp = floor(world_pos.xz * 8.0) / 8.0;
             let wave = 0.5 + 0.5 * sin(wp.x * 3.6 + t * 2.2 + cos(wp.y * 2.8 - t * 1.4));
@@ -523,7 +609,8 @@ fn fs_resolve(input: FullscreenOut) -> ResolveFragOut {
 
     // Optional atmospheric distance fog
     if (res.atmosphere_params.y > 0.0001) {
-        let fog_t = clamp(1.0 - exp(-cam_dist * res.atmosphere_params.y), 0.0, 0.85);
+        let fog_dist = max(cam_dist - 18.0, 0.0);
+        let fog_t = clamp(1.0 - exp(-fog_dist * res.atmosphere_params.y * 0.45), 0.0, 0.72);
         color = mix(color, res.fog_color_pad.rgb, fog_t);
     }
 
