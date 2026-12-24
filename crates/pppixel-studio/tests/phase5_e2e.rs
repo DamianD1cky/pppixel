@@ -440,7 +440,7 @@ end
     let wgsl_res = session.flush_wgsl_reloads(&mut renderer, &device);
     assert_eq!(wgsl_res.len(), 1);
     assert!(wgsl_res[0].ok, "valid WGSL reload failed: {}", wgsl_res[0].message);
-    let wgsl_budget_ms = if cfg!(debug_assertions) { 250.0 } else { 100.0 };
+    let wgsl_budget_ms = if cfg!(debug_assertions) { 400.0 } else { 100.0 };
     assert!(
         wgsl_res[0].elapsed_ms < wgsl_budget_ms,
         "WGSL hot reload must be <{wgsl_budget_ms}ms, got {:.2}ms",

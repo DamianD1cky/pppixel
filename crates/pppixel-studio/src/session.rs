@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use glam::{Vec3, Vec4};
+use glam::{Quat, Vec3, Vec4};
 use pppixel_core::{
     PointLight, ProjectManifest, ProjectSceneEntry, StyleDna, VoxelModel, VoxelPrefab, World,
     FIXED_PHYSICS_DT,
 };
-use pppixel_gfx::{HotReloadShaderKind, PixelRenderer};
+use pppixel_gfx::{compute_integer_present_fit, HotReloadShaderKind, PixelRenderer};
 use pppixel_player::load_world_from_source;
 use pppixel_script::{
     step_world_fixed, LuauRuntime, ScriptConfig, ScriptInput, DEFAULT_PLAYABLE_SCRIPT,
@@ -879,25 +879,105 @@ impl StudioSession {
         }
     }
 
+    /// Returns the exact virtual pixel resolution `(W, H)` used by `PixelRenderer`.
+    pub fn active_virtual_resolution(&self) -> (u32, u32) {
+        let target_w = if self.world.style.camera.virtual_resolution[0] >= 160 {
+            self.world.style.camera.virtual_resolution[0]
+        } else {
+            self.world.settings.virtual_width
+        };
+        let target_h = if self.world.style.camera.virtual_resolution[1] >= 90 {
+            self.world.style.camera.virtual_resolution[1]
+        } else {
+            self.world.settings.virtual_height
+        };
+        (target_w.clamp(160, 1920), target_h.clamp(90, 1080))
+    }
+
+    /// Resolves an entity's world-space position (accounting for parent hierarchy).
+    pub fn entity_world_pos(&self, entity_id: u32) -> Option<[f32; 3]> {
+        let xforms = self.world.resolve_all_world_transforms();
+        if let Some(wt) = xforms.get(&entity_id) {
+            return Some(wt.pos);
+        }
+        self.world
+            .entities
+            .iter()
+            .find(|e| e.id == entity_id)
+            .map(|e| e.pos)
+    }
+
+    /// Sets an entity's position from a desired world-space position, converting to parent-local
+    /// coordinates automatically when the entity has a `parent_id`.
+    pub fn set_entity_world_pos(&mut self, entity_id: u32, world_pos: [f32; 3]) -> bool {
+        let parent_id = self
+            .world
+            .entities
+            .iter()
+            .find(|e| e.id == entity_id)
+            .and_then(|e| e.parent_id);
+
+        let local_pos = if let Some(pid) = parent_id {
+            let xforms = self.world.resolve_all_world_transforms();
+            if let Some(pwt) = xforms.get(&pid) {
+                let parent_pos = Vec3::from_array(pwt.pos);
+                let parent_q: Quat = pwt.quat();
+                let parent_scale = pwt.scale.max(1e-4);
+                let rel = (Vec3::from_array(world_pos) - parent_pos) / parent_scale;
+                (parent_q.inverse() * rel).to_array()
+            } else {
+                world_pos
+            }
+        } else {
+            world_pos
+        };
+
+        let Some(ent) = self.world.entities.iter_mut().find(|e| e.id == entity_id) else {
+            return false;
+        };
+        ent.pos = local_pos;
+        self.dirty = true;
+        true
+    }
+
     /// Projects a world-space point into normalized `[0..1, 0..1]` viewport UV coordinates.
+    /// Matches `PixelRenderer` Pass 0..5 exactly (virtual resolution projection + integer present fit).
     pub fn project_world_to_uv(&self, pos: [f32; 3], vp_w: u32, vp_h: u32) -> Option<[f32; 2]> {
-        let (vp, _) = self.world.camera.view_proj(vp_w.max(1), vp_h.max(1));
+        let (virtual_w, virtual_h) = self.active_virtual_resolution();
+        let (vp, _) = self.world.camera.view_proj_offset(
+            virtual_w,
+            virtual_h,
+            self.world.camera_look_offset,
+        );
         let clip = vp * Vec4::new(pos[0], pos[1], pos[2], 1.0);
         if clip.w.abs() < 1e-5 {
             return None;
         }
         let ndc = clip.truncate() / clip.w;
-        Some([(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5])
+        let uv_virt_x = (ndc.x + 1.0) * 0.5;
+        let uv_virt_y = (1.0 - ndc.y) * 0.5;
+        let fit = compute_integer_present_fit(
+            vp_w.max(1),
+            vp_h.max(1),
+            virtual_w,
+            virtual_h,
+            self.world.style.camera.present_scale_mode,
+        );
+        let u = (uv_virt_x - 0.5) / fit[0].max(1e-5) + 0.5;
+        let v = (uv_virt_y - 0.5) / fit[1].max(1e-5) + 0.5;
+        Some([u, v])
     }
 
     /// Picks the nearest active entity to normalized viewport UV `(u, v)` within `max_uv_dist`.
     pub fn pick_entity_at_uv(&self, u: f32, v: f32, vp_w: u32, vp_h: u32) -> Option<u32> {
+        let xforms = self.world.resolve_all_world_transforms();
         let mut best: Option<(u32, f32)> = None;
         for ent in &self.world.entities {
             if !ent.active {
                 continue;
             }
-            let center = [ent.pos[0], ent.pos[1] + 0.45, ent.pos[2]];
+            let wpos = xforms.get(&ent.id).map(|wt| wt.pos).unwrap_or(ent.pos);
+            let center = [wpos[0], wpos[1] + 0.45, wpos[2]];
             if let Some([eu, ev]) = self.project_world_to_uv(center, vp_w, vp_h) {
                 let d = ((eu - u).powi(2) + (ev - v).powi(2)).sqrt();
                 if d < 0.06 && best.is_none_or(|(_, bd)| d < bd) {
@@ -906,6 +986,72 @@ impl StudioSession {
             }
         }
         best.map(|(id, _)| id)
+    }
+
+    /// Applies cumulative gizmo manipulation from drag start values so grid/angle snapping
+    /// never stalls on small per-frame mouse deltas and works identically for child entities.
+    pub fn apply_gizmo_drag_from_start(
+        &mut self,
+        entity_id: u32,
+        axis: GizmoAxis,
+        start_world_pos: [f32; 3],
+        start_yaw: f32,
+        start_scale: f32,
+        accum_world_delta: Vec3,
+        accum_px: [f32; 2],
+    ) -> bool {
+        match self.gizmo_tool {
+            GizmoTool::Translate => {
+                let mut target = start_world_pos;
+                match axis {
+                    GizmoAxis::X => target[0] += accum_world_delta.x,
+                    GizmoAxis::Y => target[1] = (target[1] + accum_world_delta.y).max(0.0),
+                    GizmoAxis::Z => target[2] += accum_world_delta.z,
+                    GizmoAxis::XZ => {
+                        target[0] += accum_world_delta.x;
+                        target[2] += accum_world_delta.z;
+                    }
+                }
+                if self.gizmo_snap {
+                    let step = 0.25f32;
+                    match axis {
+                        GizmoAxis::X => target[0] = (target[0] / step).round() * step,
+                        GizmoAxis::Y => target[1] = ((target[1] / step).round() * step).max(0.0),
+                        GizmoAxis::Z => target[2] = (target[2] / step).round() * step,
+                        GizmoAxis::XZ => {
+                            target[0] = (target[0] / step).round() * step;
+                            target[2] = (target[2] / step).round() * step;
+                        }
+                    }
+                }
+                self.set_entity_world_pos(entity_id, target)
+            }
+            GizmoTool::RotateY => {
+                let Some(ent) = self.world.entities.iter_mut().find(|e| e.id == entity_id) else {
+                    return false;
+                };
+                let mut yaw = (start_yaw + accum_px[0] * 0.75).rem_euclid(360.0);
+                if self.gizmo_snap {
+                    yaw = ((yaw / 15.0).round() * 15.0).rem_euclid(360.0);
+                }
+                ent.yaw_deg = yaw;
+                self.dirty = true;
+                true
+            }
+            GizmoTool::Scale => {
+                let Some(ent) = self.world.entities.iter_mut().find(|e| e.id == entity_id) else {
+                    return false;
+                };
+                let factor = (1.0 + (accum_px[0] - accum_px[1]) * 0.004).max(0.05);
+                let mut scale = (start_scale * factor).clamp(0.2, 4.0);
+                if self.gizmo_snap {
+                    scale = ((scale * 4.0).round() / 4.0).clamp(0.25, 4.0);
+                }
+                ent.scale = scale;
+                self.dirty = true;
+                true
+            }
+        }
     }
 
     /// Applies an interactive 3D Transform Gizmo drag to the selected entity.
@@ -989,6 +1135,103 @@ mod tests {
         assert_eq!(
             classify_wgsl_shader_kind(Path::new("crates/pppixel-gfx/src/shaders.wgsl")),
             HotReloadShaderKind::SceneAndPresent
+        );
+    }
+
+    #[test]
+    fn project_world_to_uv_matches_integer_present_fit_and_gizmo_drag_is_1_to_1() {
+        let mut session = StudioSession::new_template("arpg");
+        session.world.camera.yaw_deg = 37.0;
+        session.world.camera.elevation_deg = 41.0;
+        session.world.camera.zoom = 1.35;
+        session.world.camera.target = [12.0, 14.0];
+
+        let vp_w = 1800u32;
+        let vp_h = 1500u32;
+        let (virtual_w, virtual_h) = session.active_virtual_resolution();
+        let fit = compute_integer_present_fit(
+            vp_w,
+            vp_h,
+            virtual_w,
+            virtual_h,
+            session.world.style.camera.present_scale_mode,
+        );
+        assert!(fit[0] > 1.1 && fit[1] > 1.5);
+
+        let test_world = [14.5, 1.2, 11.3];
+        let [u, v] = session
+            .project_world_to_uv(test_world, vp_w, vp_h)
+            .expect("projected uv");
+        let sampled_virt_u = (u - 0.5) * fit[0] + 0.5;
+        let sampled_virt_v = (v - 0.5) * fit[1] + 0.5;
+
+        let (vp, _) = session.world.camera.view_proj_offset(
+            virtual_w,
+            virtual_h,
+            session.world.camera_look_offset,
+        );
+        let clip = vp * Vec4::new(test_world[0], test_world[1], test_world[2], 1.0);
+        let ndc = clip.truncate() / clip.w;
+        let expected_virt_u = (ndc.x + 1.0) * 0.5;
+        let expected_virt_v = (1.0 - ndc.y) * 0.5;
+        assert!((sampled_virt_u - expected_virt_u).abs() < 1e-5);
+        assert!((sampled_virt_v - expected_virt_v).abs() < 1e-5);
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::new(240.0, 44.0), egui::vec2(900.0, 750.0));
+        let eid = session.world.entities[0].id;
+        let start_pos = session.entity_world_pos(eid).unwrap();
+        let anchor = [start_pos[0], start_pos[1] + 0.5, start_pos[2]];
+        let [u0, v0] = session.project_world_to_uv(anchor, vp_w, vp_h).unwrap();
+        let start_px = egui::Pos2::new(rect.left() + u0 * rect.width(), rect.top() + v0 * rect.height());
+
+        let drag_px = egui::vec2(83.0, -47.0);
+        let delta_xz = crate::ui::viewport::solve_screen_delta_on_xz(
+            &session,
+            rect,
+            vp_w,
+            vp_h,
+            anchor,
+            drag_px,
+        )
+        .expect("xz inversion");
+        session.gizmo_snap = false;
+        assert!(session.apply_gizmo_drag_from_start(
+            eid,
+            GizmoAxis::XZ,
+            start_pos,
+            0.0,
+            1.0,
+            Vec3::new(delta_xz[0], 0.0, delta_xz[1]),
+            [drag_px.x, drag_px.y],
+        ));
+        let new_pos = session.entity_world_pos(eid).unwrap();
+        let [u1, v1] = session
+            .project_world_to_uv([new_pos[0], new_pos[1] + 0.5, new_pos[2]], vp_w, vp_h)
+            .unwrap();
+        let end_px = egui::Pos2::new(rect.left() + u1 * rect.width(), rect.top() + v1 * rect.height());
+        let err = (end_px - (start_px + drag_px)).length();
+        assert!(err < 1e-2, "expected 1:1 gizmo/entity pixel match, got err={err}");
+
+        session.gizmo_snap = true;
+        let snap_start = [10.0, 0.0, 10.0];
+        let mut accum = Vec3::ZERO;
+        for _ in 0..10 {
+            accum.x += 0.04;
+            session.apply_gizmo_drag_from_start(
+                eid,
+                GizmoAxis::X,
+                snap_start,
+                0.0,
+                1.0,
+                accum,
+                [0.0, 0.0],
+            );
+        }
+        let snapped_pos = session.entity_world_pos(eid).unwrap();
+        assert!(
+            (snapped_pos[0] - 10.5).abs() < 1e-4,
+            "expected snapped X=10.5, got {}",
+            snapped_pos[0]
         );
     }
 }

@@ -752,26 +752,13 @@ impl StudioApp {
             return;
         };
 
-        // 4. Resize offscreen 3D viewport texture if central pane changed
-        gpu.ensure_viewport_size(self.desired_vp_size[0], self.desired_vp_size[1]);
-
-        // 5. Render the exact 6-Pass PixelRenderer into the egui native viewport texture
-        gpu.pixel_renderer.render(
-            &gpu.device,
-            &gpu.queue,
-            &gpu.viewport.view,
-            gpu.viewport.width,
-            gpu.viewport.height,
-            &self.session.world,
-        );
-
         let vp_tex_id = gpu.viewport.egui_tex_id;
         let vp_w = gpu.viewport.width;
         let vp_h = gpu.viewport.height;
         let backend_name = gpu.backend_name.clone();
         let fps = self.fps;
 
-        // 6. Build egui Director Console layout
+        // 4. Build egui Director Console layout & process gizmo/camera/inspector edits first
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             draw_director_ui(
@@ -788,6 +775,18 @@ impl StudioApp {
         });
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
+
+        // 5. Resize offscreen 3D viewport texture to exact same-frame size and render 6-Pass
+        // PixelRenderer using the already-updated world so 3D entities and Gizmo have 0-frame lag.
+        gpu.ensure_viewport_size(self.desired_vp_size[0], self.desired_vp_size[1]);
+        gpu.pixel_renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &gpu.viewport.view,
+            gpu.viewport.width,
+            gpu.viewport.height,
+            &self.session.world,
+        );
 
         // 7. Submit egui render pass to window swapchain
         let frame = match gpu.surface.get_current_texture() {

@@ -18,8 +18,8 @@ pub fn draw_viewport(
     ui_state: &mut UiState,
     desired_vp_size: &mut [u32; 2],
     vp_tex_id: egui::TextureId,
-    vp_w: u32,
-    vp_h: u32,
+    _prev_vp_w: u32,
+    _prev_vp_h: u32,
 ) {
     let central_frame = Frame::NONE.fill(Palette::BG_CANVAS);
 
@@ -30,7 +30,9 @@ pub fn draw_viewport(
             let ppp = ctx.pixels_per_point();
             let target_w = (avail.x.max(160.0) * ppp).round() as u32;
             let target_h = (avail.y.max(120.0) * ppp).round() as u32;
-            *desired_vp_size = [target_w.clamp(160, 3840), target_h.clamp(120, 2160)];
+            let vp_w = target_w.clamp(160, 3840);
+            let vp_h = target_h.clamp(120, 2160);
+            *desired_vp_size = [vp_w, vp_h];
 
             let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
             let painter = ui.painter_at(rect);
@@ -63,12 +65,17 @@ pub fn draw_viewport(
             if response.dragged_by(egui::PointerButton::Middle) {
                 ui_state.camera_anim = None;
                 let d = response.drag_delta();
-                let yaw = session.world.camera.yaw_deg.to_radians();
-                let pan_speed = 0.015 / session.world.camera.zoom.max(0.35);
-                let right = [yaw.cos(), -yaw.sin()];
-                let fwd = [-yaw.sin(), -yaw.cos()];
-                session.world.camera.target[0] -= (d.x * right[0] - d.y * fwd[0]) * pan_speed;
-                session.world.camera.target[1] -= (d.x * right[1] - d.y * fwd[1]) * pan_speed;
+                let target_world = [
+                    session.world.camera.target[0],
+                    0.6,
+                    session.world.camera.target[1],
+                ];
+                if let Some(delta_xz) =
+                    solve_screen_delta_on_xz(session, rect, vp_w, vp_h, target_world, d)
+                {
+                    session.world.camera.target[0] -= delta_xz[0];
+                    session.world.camera.target[1] -= delta_xz[1];
+                }
             }
 
             // 3. Draw AI Hot-Reload / Spawn highlight pulses over updated entities
@@ -80,18 +87,7 @@ pub fn draw_viewport(
 
                 let mut gizmo_consumed = false;
                 if let Some(eid) = session.world.selected_entity {
-                    if let Some(ent) = session.world.entities.iter().find(|e| e.id == eid).cloned()
-                    {
-                        draw_selection_brackets(
-                            &painter,
-                            rect,
-                            session,
-                            [ent.pos[0], ent.pos[1] + 0.45, ent.pos[2]],
-                            &ent.name,
-                            Palette::ACCENT,
-                            vp_w,
-                            vp_h,
-                        );
+                    if session.world.entities.iter().any(|e| e.id == eid) {
                         gizmo_consumed = draw_and_handle_gizmo(
                             ctx,
                             &painter,
@@ -99,7 +95,7 @@ pub fn draw_viewport(
                             &response,
                             session,
                             ui_state,
-                            &ent,
+                            eid,
                             vp_w,
                             vp_h,
                         );
@@ -656,11 +652,11 @@ fn draw_entity_highlight_pulses(
         if age >= 2.4 {
             continue;
         }
-        let Some(ent) = session.world.entities.iter().find(|e| e.id == eid) else {
+        let Some(wpos) = session.entity_world_pos(eid) else {
             continue;
         };
         let Some([u, v]) =
-            session.project_world_to_uv([ent.pos[0], ent.pos[1] + 0.5, ent.pos[2]], vp_w, vp_h)
+            session.project_world_to_uv([wpos[0], wpos[1] + 0.5, wpos[2]], vp_w, vp_h)
         else {
             continue;
         };
@@ -782,6 +778,65 @@ fn pick_light_at_uv(
     best.map(|(id, _)| id)
 }
 
+fn project_world_to_screen(
+    session: &StudioSession,
+    rect: Rect,
+    vp_w: u32,
+    vp_h: u32,
+    world_pos: [f32; 3],
+) -> Option<Pos2> {
+    let [u, v] = session.project_world_to_uv(world_pos, vp_w, vp_h)?;
+    Some(Pos2::new(
+        rect.left() + u * rect.width(),
+        rect.top() + v * rect.height(),
+    ))
+}
+
+/// Exactly inverts a screen-space pixel drag `delta` onto the horizontal XZ plane at `anchor`.
+/// Because the camera projection is orthographic, solving the 2x2 basis system `(vx, vz)`
+/// matches `PixelRenderer`'s virtual resolution and integer present fit with zero drift.
+pub(crate) fn solve_screen_delta_on_xz(
+    session: &StudioSession,
+    rect: Rect,
+    vp_w: u32,
+    vp_h: u32,
+    anchor: [f32; 3],
+    delta: Vec2,
+) -> Option<[f32; 2]> {
+    let origin = project_world_to_screen(session, rect, vp_w, vp_h, anchor)?;
+    let x_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [anchor[0] + 1.0, anchor[1], anchor[2]],
+    )?;
+    let z_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [anchor[0], anchor[1], anchor[2] + 1.0],
+    )?;
+    let vx = x_end - origin;
+    let vz = z_end - origin;
+    let det = vx.x * vz.y - vx.y * vz.x;
+    if det.abs() < 1e-4 {
+        return None;
+    }
+    let dx = (delta.x * vz.y - delta.y * vz.x) / det;
+    let dz = (vx.x * delta.y - vx.y * delta.x) / det;
+    Some([dx, dz])
+}
+
+fn solve_screen_delta_on_axis(delta: Vec2, axis_screen_vec: Vec2, axis_world_len: f32) -> f32 {
+    let len_sq = axis_screen_vec.length_sq();
+    if len_sq < 1e-2 {
+        return 0.0;
+    }
+    ((delta.x * axis_screen_vec.x + delta.y * axis_screen_vec.y) / len_sq) * axis_world_len
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_and_handle_gizmo(
     ctx: &egui::Context,
@@ -790,28 +845,212 @@ fn draw_and_handle_gizmo(
     response: &egui::Response,
     session: &mut StudioSession,
     ui_state: &mut UiState,
-    entity: &pppixel_core::Entity,
+    entity_id: u32,
     vp_w: u32,
     vp_h: u32,
 ) -> bool {
-    let anchor_world = [entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]];
-    let to_screen = |wpos: [f32; 3]| -> Option<Pos2> {
-        let [u, v] = session.project_world_to_uv(wpos, vp_w, vp_h)?;
-        Some(Pos2::new(
-            rect.left() + u * rect.width(),
-            rect.top() + v * rect.height(),
-        ))
+    let Some(pre_world_pos) = session.entity_world_pos(entity_id) else {
+        return false;
     };
-    let Some(origin) = to_screen(anchor_world) else {
+    let Some((pre_yaw, pre_scale, ent_name)) = session
+        .world
+        .entities
+        .iter()
+        .find(|e| e.id == entity_id)
+        .map(|e| (e.yaw_deg, e.scale, e.name.clone()))
+    else {
         return false;
     };
 
+    let axis_len = 1.25f32;
+    let pre_anchor = [pre_world_pos[0], pre_world_pos[1] + 0.5, pre_world_pos[2]];
+    let Some(pre_origin) = project_world_to_screen(session, rect, vp_w, vp_h, pre_anchor) else {
+        return false;
+    };
+    let pre_x_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [pre_anchor[0] + axis_len, pre_anchor[1], pre_anchor[2]],
+    )
+    .unwrap_or(pre_origin + Vec2::new(56.0, 0.0));
+    let pre_y_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [pre_anchor[0], pre_anchor[1] + axis_len, pre_anchor[2]],
+    )
+    .unwrap_or(pre_origin + Vec2::new(0.0, -56.0));
+    let pre_z_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [pre_anchor[0], pre_anchor[1], pre_anchor[2] + axis_len],
+    )
+    .unwrap_or(pre_origin + Vec2::new(-38.0, 32.0));
+
+    // Hit-test hover axis (segment distance + handle radius)
+    let pointer_pos = response.hover_pos().or_else(|| response.interact_pointer_pos());
+    let hovered = if ui_state.active_gizmo_axis.is_some() {
+        ui_state.active_gizmo_axis
+    } else if let Some(p) = pointer_pos {
+        match session.gizmo_tool {
+            GizmoTool::Translate => {
+                if p.distance(pre_origin) < 13.0 {
+                    Some(GizmoAxis::XZ)
+                } else if dist_point_to_segment(p, pre_origin, pre_x_end) < 11.0 {
+                    Some(GizmoAxis::X)
+                } else if dist_point_to_segment(p, pre_origin, pre_y_end) < 11.0 {
+                    Some(GizmoAxis::Y)
+                } else if dist_point_to_segment(p, pre_origin, pre_z_end) < 11.0 {
+                    Some(GizmoAxis::Z)
+                } else {
+                    None
+                }
+            }
+            GizmoTool::RotateY => {
+                let d = p.distance(pre_origin);
+                ((d - 46.0).abs() < 12.0 || d < 16.0).then_some(GizmoAxis::Y)
+            }
+            GizmoTool::Scale => (p.distance(pre_origin) < 30.0).then_some(GizmoAxis::XZ),
+        }
+    } else {
+        None
+    };
+    ui_state.hovered_gizmo_axis = hovered;
+
+    // 1. Handle input & update entity transform BEFORE drawing gizmo so the 3D scene and gizmo
+    // render at the exact same world coordinates in the same frame.
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(axis) = hovered {
+            ui_state.active_gizmo_axis = Some(axis);
+            ui_state.gizmo_drag_snapshot = Some(session.world.clone());
+            ui_state.gizmo_drag_start_pos = pre_world_pos;
+            ui_state.gizmo_drag_start_yaw = pre_yaw;
+            ui_state.gizmo_drag_start_scale = pre_scale;
+            ui_state.gizmo_drag_accum_world = Vec3::ZERO;
+            ui_state.gizmo_drag_accum_px = [0.0, 0.0];
+        }
+    }
+
+    let mut consumed = hovered.is_some() && response.clicked_by(egui::PointerButton::Primary);
+    let mut show_readout = false;
+    if response.dragged_by(egui::PointerButton::Primary) {
+        if let Some(axis) = ui_state.active_gizmo_axis {
+            consumed = true;
+            show_readout = true;
+            let fine = if ctx.input(|i| i.modifiers.shift) {
+                0.25
+            } else {
+                1.0
+            };
+            let d = response.drag_delta() * fine;
+            let world_delta = match axis {
+                GizmoAxis::X => Vec3::new(
+                    solve_screen_delta_on_axis(d, pre_x_end - pre_origin, axis_len),
+                    0.0,
+                    0.0,
+                ),
+                GizmoAxis::Y => Vec3::new(
+                    0.0,
+                    solve_screen_delta_on_axis(d, pre_y_end - pre_origin, axis_len),
+                    0.0,
+                ),
+                GizmoAxis::Z => Vec3::new(
+                    0.0,
+                    0.0,
+                    solve_screen_delta_on_axis(d, pre_z_end - pre_origin, axis_len),
+                ),
+                GizmoAxis::XZ => {
+                    if let Some(xz) =
+                        solve_screen_delta_on_xz(session, rect, vp_w, vp_h, pre_anchor, d)
+                    {
+                        Vec3::new(xz[0], 0.0, xz[1])
+                    } else {
+                        Vec3::ZERO
+                    }
+                }
+            };
+            ui_state.gizmo_drag_accum_world += world_delta;
+            ui_state.gizmo_drag_accum_px[0] += d.x;
+            ui_state.gizmo_drag_accum_px[1] += d.y;
+            session.apply_gizmo_drag_from_start(
+                entity_id,
+                axis,
+                ui_state.gizmo_drag_start_pos,
+                ui_state.gizmo_drag_start_yaw,
+                ui_state.gizmo_drag_start_scale,
+                ui_state.gizmo_drag_accum_world,
+                ui_state.gizmo_drag_accum_px,
+            );
+        }
+    }
+
+    if response.drag_stopped() {
+        if ui_state.active_gizmo_axis.take().is_some() {
+            if let Some(snapshot) = ui_state.gizmo_drag_snapshot.take() {
+                let label = match session.gizmo_tool {
+                    GizmoTool::Translate => format!("Move {ent_name}"),
+                    GizmoTool::RotateY => format!("Rotate {ent_name}"),
+                    GizmoTool::Scale => format!("Scale {ent_name}"),
+                };
+                session.push_undo_world(label, snapshot);
+            }
+        }
+    }
+
+    if hovered.is_some() {
+        ctx.set_cursor_icon(if ui_state.active_gizmo_axis.is_some() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+    }
+
+    // 2. Draw selection brackets, ground drop line, and Gizmo at the UPDATED world transform
+    let world_pos = session.entity_world_pos(entity_id).unwrap_or(pre_world_pos);
+    let (cur_yaw, cur_scale) = session
+        .world
+        .entities
+        .iter()
+        .find(|e| e.id == entity_id)
+        .map(|e| (e.yaw_deg, e.scale))
+        .unwrap_or((pre_yaw, pre_scale));
+    let anchor_world = [world_pos[0], world_pos[1] + 0.5, world_pos[2]];
+
+    draw_selection_brackets(
+        painter,
+        rect,
+        session,
+        [world_pos[0], world_pos[1] + 0.45, world_pos[2]],
+        &ent_name,
+        Palette::ACCENT,
+        vp_w,
+        vp_h,
+    );
+
+    let Some(origin) = project_world_to_screen(session, rect, vp_w, vp_h, anchor_world) else {
+        return consumed;
+    };
+
     // Ground drop shadow line if elevated above ground
-    let ground_y = session.world.tilemap.get_height_world(entity.pos[0], entity.pos[2]);
-    if entity.pos[1] > ground_y + 0.08 {
+    let ground_y = session
+        .world
+        .tilemap
+        .get_height_world(world_pos[0], world_pos[2]);
+    if world_pos[1] > ground_y + 0.08 {
         if let (Some(base_p), Some(ground_p)) = (
-            to_screen(entity.pos),
-            to_screen([entity.pos[0], ground_y, entity.pos[2]]),
+            project_world_to_screen(session, rect, vp_w, vp_h, world_pos),
+            project_world_to_screen(
+                session,
+                rect,
+                vp_w,
+                vp_h,
+                [world_pos[0], ground_y, world_pos[2]],
+            ),
         ) {
             draw_dashed_line(
                 painter,
@@ -823,51 +1062,30 @@ fn draw_and_handle_gizmo(
         }
     }
 
-    let axis_len = 1.25f32;
-    let x_end = to_screen([anchor_world[0] + axis_len, anchor_world[1], anchor_world[2]])
-        .unwrap_or(origin + Vec2::new(56.0, 0.0));
-    let y_end = to_screen([anchor_world[0], anchor_world[1] + axis_len, anchor_world[2]])
-        .unwrap_or(origin + Vec2::new(0.0, -56.0));
-    let z_end = to_screen([anchor_world[0], anchor_world[1], anchor_world[2] + axis_len])
-        .unwrap_or(origin + Vec2::new(-38.0, 32.0));
-
-    // Hit-test hover axis (segment distance + handle radius)
-    let pointer_pos = response.hover_pos().or_else(|| response.interact_pointer_pos());
-    let hovered = if ui_state.active_gizmo_axis.is_some() {
-        ui_state.active_gizmo_axis
-    } else if let Some(p) = pointer_pos {
-        match session.gizmo_tool {
-            GizmoTool::Translate => {
-                if p.distance(origin) < 13.0 {
-                    Some(GizmoAxis::XZ)
-                } else if dist_point_to_segment(p, origin, x_end) < 11.0 {
-                    Some(GizmoAxis::X)
-                } else if dist_point_to_segment(p, origin, y_end) < 11.0 {
-                    Some(GizmoAxis::Y)
-                } else if dist_point_to_segment(p, origin, z_end) < 11.0 {
-                    Some(GizmoAxis::Z)
-                } else {
-                    None
-                }
-            }
-            GizmoTool::RotateY => {
-                let d = p.distance(origin);
-                ((d - 46.0).abs() < 12.0 || d < 16.0).then_some(GizmoAxis::Y)
-            }
-            GizmoTool::Scale => (p.distance(origin) < 30.0).then_some(GizmoAxis::XZ),
-        }
-    } else {
-        None
-    };
-    ui_state.hovered_gizmo_axis = hovered;
-
-    if hovered.is_some() {
-        ctx.set_cursor_icon(if ui_state.active_gizmo_axis.is_some() {
-            egui::CursorIcon::Grabbing
-        } else {
-            egui::CursorIcon::Grab
-        });
-    }
+    let x_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [anchor_world[0] + axis_len, anchor_world[1], anchor_world[2]],
+    )
+    .unwrap_or(origin + Vec2::new(56.0, 0.0));
+    let y_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [anchor_world[0], anchor_world[1] + axis_len, anchor_world[2]],
+    )
+    .unwrap_or(origin + Vec2::new(0.0, -56.0));
+    let z_end = project_world_to_screen(
+        session,
+        rect,
+        vp_w,
+        vp_h,
+        [anchor_world[0], anchor_world[1], anchor_world[2] + axis_len],
+    )
+    .unwrap_or(origin + Vec2::new(-38.0, 32.0));
 
     // Draw crisp Gizmo handles
     match session.gizmo_tool {
@@ -923,7 +1141,7 @@ fn draw_and_handle_gizmo(
                 Palette::ACCENT_AMBER
             };
             painter.circle_stroke(origin, 46.0, Stroke::new(if hot { 3.5_f32 } else { 2.4_f32 }, col));
-            let yaw_rad = entity.yaw_deg.to_radians();
+            let yaw_rad = cur_yaw.to_radians();
             let dir_pt = Pos2::new(
                 origin.x + yaw_rad.cos() * 46.0,
                 origin.y + yaw_rad.sin() * 46.0,
@@ -958,100 +1176,36 @@ fn draw_and_handle_gizmo(
         }
     }
 
-    if response.drag_started_by(egui::PointerButton::Primary) {
-        if let Some(axis) = hovered {
-            ui_state.active_gizmo_axis = Some(axis);
-            ui_state.gizmo_drag_snapshot = Some(session.world.clone());
-            ui_state.gizmo_drag_start_pos = entity.pos;
-            ui_state.gizmo_drag_start_yaw = entity.yaw_deg;
-            ui_state.gizmo_drag_start_scale = entity.scale;
-        }
-    }
-
-    let mut consumed = hovered.is_some() && response.clicked_by(egui::PointerButton::Primary);
-    if response.dragged_by(egui::PointerButton::Primary) {
-        if let Some(axis) = ui_state.active_gizmo_axis {
-            consumed = true;
-            let fine = if ctx.input(|i| i.modifiers.shift) {
-                0.25
-            } else {
-                1.0
+    if show_readout {
+        if let Some(cursor) = response.interact_pointer_pos() {
+            let readout = match session.gizmo_tool {
+                GizmoTool::Translate => format!(
+                    "X {:.2}  Y {:.2}  Z {:.2}",
+                    world_pos[0], world_pos[1], world_pos[2]
+                ),
+                GizmoTool::RotateY => format!("Yaw {:.1}°", cur_yaw),
+                GizmoTool::Scale => format!("Scale {:.2}×", cur_scale),
             };
-            let d = response.drag_delta() * fine;
-            let scale_world = 0.014 / session.world.camera.zoom.max(0.35);
-            let world_delta = match axis {
-                GizmoAxis::X => {
-                    let dir = (x_end - origin).normalized();
-                    Vec3::new((d.x * dir.x + d.y * dir.y) * scale_world, 0.0, 0.0)
-                }
-                GizmoAxis::Y => {
-                    let dir = (y_end - origin).normalized();
-                    Vec3::new(0.0, (d.x * dir.x + d.y * dir.y) * scale_world, 0.0)
-                }
-                GizmoAxis::Z => {
-                    let dir = (z_end - origin).normalized();
-                    Vec3::new(0.0, 0.0, (d.x * dir.x + d.y * dir.y) * scale_world)
-                }
-                GizmoAxis::XZ => {
-                    let yaw = session.world.camera.yaw_deg.to_radians();
-                    let right = [yaw.cos(), -yaw.sin()];
-                    let fwd = [-yaw.sin(), -yaw.cos()];
-                    Vec3::new(
-                        (d.x * right[0] - d.y * fwd[0]) * scale_world,
-                        0.0,
-                        (d.x * right[1] - d.y * fwd[1]) * scale_world,
-                    )
-                }
-            };
-            session.apply_gizmo_drag(entity.id, axis, world_delta, [d.x, d.y]);
-
-            // Floating numeric readout bubble next to cursor
-            if let (Some(cursor), Some(updated)) = (
-                response.interact_pointer_pos(),
-                session.world.entities.iter().find(|e| e.id == entity.id),
-            ) {
-                let readout = match session.gizmo_tool {
-                    GizmoTool::Translate => format!(
-                        "X {:.2}  Y {:.2}  Z {:.2}",
-                        updated.pos[0], updated.pos[1], updated.pos[2]
-                    ),
-                    GizmoTool::RotateY => format!("Yaw {:.1}°", updated.yaw_deg),
-                    GizmoTool::Scale => format!("Scale {:.2}×", updated.scale),
-                };
-                let galley = painter.layout_no_wrap(
-                    readout,
-                    egui::FontId::monospace(11.5),
-                    Palette::TEXT_PRIMARY,
-                );
-                let bubble_pos = cursor + Vec2::new(16.0, -24.0);
-                let bubble_rect =
-                    Rect::from_min_size(bubble_pos, galley.size() + Vec2::new(14.0, 8.0));
-                painter.rect_filled(bubble_rect, CornerRadius::same(6), Palette::BG_HUD_SOLID);
-                painter.rect_stroke(
-                    bubble_rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0_f32, Palette::ACCENT),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(
-                    bubble_rect.min + Vec2::new(7.0, 4.0),
-                    galley,
-                    Palette::TEXT_PRIMARY,
-                );
-            }
-        }
-    }
-
-    if response.drag_stopped() {
-        if ui_state.active_gizmo_axis.take().is_some() {
-            if let Some(snapshot) = ui_state.gizmo_drag_snapshot.take() {
-                let label = match session.gizmo_tool {
-                    GizmoTool::Translate => format!("Move {}", entity.name),
-                    GizmoTool::RotateY => format!("Rotate {}", entity.name),
-                    GizmoTool::Scale => format!("Scale {}", entity.name),
-                };
-                session.push_undo_world(label, snapshot);
-            }
+            let galley = painter.layout_no_wrap(
+                readout,
+                egui::FontId::monospace(11.5),
+                Palette::TEXT_PRIMARY,
+            );
+            let bubble_pos = cursor + Vec2::new(16.0, -24.0);
+            let bubble_rect =
+                Rect::from_min_size(bubble_pos, galley.size() + Vec2::new(14.0, 8.0));
+            painter.rect_filled(bubble_rect, CornerRadius::same(6), Palette::BG_HUD_SOLID);
+            painter.rect_stroke(
+                bubble_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, Palette::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                bubble_rect.min + Vec2::new(7.0, 4.0),
+                galley,
+                Palette::TEXT_PRIMARY,
+            );
         }
     }
     consumed
