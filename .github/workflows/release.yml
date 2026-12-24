@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI & Vulkan dev libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libvulkan1 \
+            libx11-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libasound2-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: |
+          cargo build --release \
+            --bin pppixel \
+            --bin pppixeld \
+            --bin pppixel-player \
+            --bin pppixel-studio
+
+      - name: Package Unix archive (.tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TARGET="${{ matrix.target }}"
+          PKG="pppixel-${TAG}-${TARGET}"
+          mkdir -p "${PKG}" release-artifacts
+          cp target/release/pppixel \
+             target/release/pppixeld \
+             target/release/pppixel-player \
+             target/release/pppixel-studio \
+             "${PKG}/"
+          cp README.md README_ZH.md LICENSE "${PKG}/"
+          cp -R skills "${PKG}/skills"
+          tar -czf "release-artifacts/${PKG}.tar.gz" "${PKG}"
+          ls -lh "release-artifacts/${PKG}.tar.gz"
+
+      - name: Package Windows archive (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $target = "${{ matrix.target }}"
+          $pkg = "pppixel-$tag-$target"
+          New-Item -ItemType Directory -Force -Path $pkg, "release-artifacts" | Out-Null
+          Copy-Item `
+            "target/release/pppixel.exe", `
+            "target/release/pppixeld.exe", `
+            "target/release/pppixel-player.exe", `
+            "target/release/pppixel-studio.exe" `
+            -Destination $pkg
+          Copy-Item "README.md", "README_ZH.md", "LICENSE" -Destination $pkg
+          Copy-Item -Recurse "skills" -Destination "$pkg/skills"
+          Compress-Archive -Path $pkg -DestinationPath "release-artifacts/$pkg.zip" -Force
+          Get-Item "release-artifacts/$pkg.zip"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: pppixel-${{ matrix.target }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.zip)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release archives were produced." >&2
+            exit 1
+          fi
+          (
+            cd dist
+            shopt -s nullglob
+            archives=(*.tar.gz *.zip)
+            sha256sum "${archives[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "PPPixel ${TAG}" \
+              --generate-notes
+          fi
