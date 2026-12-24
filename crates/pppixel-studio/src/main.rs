@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use std::env;
 use std::path::PathBuf;
 use std::process;
@@ -28,7 +33,7 @@ fn main() {
                 }
             }
             other => {
-                if !other.starts_with("--") && source_path.is_none() {
+                if !other.starts_with('-') && source_path.is_none() {
                     source_path = Some(PathBuf::from(other));
                 }
             }

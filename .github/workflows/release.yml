@@ -76,12 +76,74 @@ jobs:
           tar -czf "release-artifacts/${PKG}.tar.gz" "${PKG}"
           ls -lh "release-artifacts/${PKG}.tar.gz"
 
-      - name: Package Windows archive (.zip)
+      - name: Package macOS .app & .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          APP_NAME="PPPixel Studio.app"
+          DMG_STAGE="dmg-stage"
+          APP_DIR="${DMG_STAGE}/${APP_NAME}"
+          rm -rf "${DMG_STAGE}"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" release-artifacts
+
+          cp target/release/pppixel-studio \
+             target/release/pppixel-player \
+             target/release/pppixel \
+             target/release/pppixeld \
+             "${APP_DIR}/Contents/MacOS/"
+          chmod +x "${APP_DIR}/Contents/MacOS/"*
+          cp README.md README_ZH.md LICENSE "${APP_DIR}/Contents/Resources/"
+          cp -R skills "${APP_DIR}/Contents/Resources/skills"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>PPPixel Studio</string>
+            <key>CFBundleDisplayName</key>
+            <string>PPPixel Studio</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.damiand1cky.pppixel.studio</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>pppixel-studio</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP_DIR}"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+
+          DMG_OUT="release-artifacts/PPPixel-Studio-${TAG}-aarch64.dmg"
+          hdiutil create \
+            -volname "PPPixel Studio ${TAG}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov \
+            -format UDZO \
+            "${DMG_OUT}"
+          ls -lh "${DMG_OUT}"
+
+      - name: Package Windows archive (.zip), portable .exe & Setup .exe
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
           $target = "${{ matrix.target }}"
           $pkg = "pppixel-$tag-$target"
           New-Item -ItemType Directory -Force -Path $pkg, "release-artifacts" | Out-Null
@@ -89,8 +151,30 @@ jobs:
           Copy-Item -Path $bins -Destination $pkg
           Copy-Item -Path @("README.md", "README_ZH.md", "LICENSE") -Destination $pkg
           Copy-Item -Recurse "skills" -Destination "$pkg/skills"
+
+          # 1. Portable full suite .zip
           Compress-Archive -Path $pkg -DestinationPath "release-artifacts/$pkg.zip" -Force
-          Get-Item "release-artifacts/$pkg.zip"
+
+          # 2. Standalone portable GUI .exe (double-click to run)
+          Copy-Item "target/release/pppixel-studio.exe" -Destination "release-artifacts/PPPixel-Studio-$tag-x86_64.exe"
+
+          # 3. Windows Installer Setup .exe (Inno Setup)
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $pkgAbs = (Resolve-Path $pkg).Path
+          $outAbs = (Resolve-Path "release-artifacts").Path
+          & $iscc `
+            "/DAppVersion=$ver" `
+            "/DSourceDir=$pkgAbs" `
+            "/DOutputDir=$outAbs" `
+            "/DOutputBaseFilename=PPPixel-Setup-$tag-x86_64" `
+            "packaging/windows/pppixel.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup failed with exit code $LASTEXITCODE"
+          }
+          Get-ChildItem "release-artifacts"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v4
@@ -121,7 +205,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(dist/*.tar.gz dist/*.zip)
+          files=(dist/*.tar.gz dist/*.zip dist/*.dmg dist/*.exe)
           if [ ${#files[@]} -eq 0 ]; then
             echo "No release archives were produced." >&2
             exit 1
@@ -129,7 +213,7 @@ jobs:
           (
             cd dist
             shopt -s nullglob
-            archives=(*.tar.gz *.zip)
+            archives=(*.tar.gz *.zip *.dmg *.exe)
             sha256sum "${archives[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
           )
           cat dist/SHA256SUMS.txt
