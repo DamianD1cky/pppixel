@@ -1,23 +1,26 @@
-
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use glam::Vec3;
-use pppixel_core::{DebugView, VoxelPrefab};
 use pppixel_gfx::PixelRenderer;
 use pppixel_script::ScriptInput;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowAttributesExtMacOS;
 use winit::window::{Window, WindowId};
 
 use crate::export::{export_native_game_bundle, export_pppak_v2};
-use crate::session::{GizmoAxis, GizmoTool, PlayState, StudioSession};
+use crate::hot_reload::HotReloadKind;
+use crate::session::{GizmoTool, PlayState, ReloadRecord, StudioSession};
+use crate::ui::draw_director_ui;
+use crate::ui::state::{ToastAction, ToastKind, UiAction, UiState};
+use crate::ui::theme::install_fonts_and_theme;
 
 struct ViewportTarget {
     width: u32,
@@ -43,8 +46,8 @@ struct StudioGpu {
 
 impl StudioGpu {
     fn ensure_viewport_size(&mut self, w: u32, h: u32) {
-        let w = w.clamp(160, 2048);
-        let h = h.clamp(120, 1440);
+        let w = w.clamp(160, 3840);
+        let h = h.clamp(120, 2160);
         if self.viewport.width == w && self.viewport.height == h {
             return;
         }
@@ -78,32 +81,36 @@ impl StudioGpu {
 
 struct StudioApp {
     session: StudioSession,
+    ui_state: UiState,
     gpu: Option<StudioGpu>,
     keys: HashSet<KeyCode>,
     just_pressed: BTreeSet<String>,
-    active_gizmo_axis: Option<GizmoAxis>,
+    modifiers: Modifiers,
     desired_vp_size: [u32; 2],
     last_frame: Instant,
     fps_mark: Instant,
     frames: u32,
     fps: f32,
+    needs_redraw: bool,
     init_error: Option<String>,
 }
 
 impl StudioApp {
-    fn new(session: StudioSession) -> Self {
+    fn new(session: StudioSession, launched_without_path: bool) -> Self {
         let now = Instant::now();
         Self {
             session,
+            ui_state: UiState::new(launched_without_path),
             gpu: None,
             keys: HashSet::new(),
             just_pressed: BTreeSet::new(),
-            active_gizmo_axis: None,
+            modifiers: Modifiers::default(),
             desired_vp_size: [960, 540],
             last_frame: now,
             fps_mark: now,
             frames: 0,
             fps: 60.0,
+            needs_redraw: true,
             init_error: None,
         }
     }
@@ -169,6 +176,8 @@ impl StudioApp {
             PixelRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, vw, vh);
 
         let egui_ctx = egui::Context::default();
+        install_fonts_and_theme(&egui_ctx);
+
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -221,6 +230,451 @@ impl StudioApp {
         Ok(())
     }
 
+    fn update_window_title(&self) {
+        if let Some(gpu) = &self.gpu {
+            let dirty = if self.session.dirty { " *" } else { "" };
+            gpu.window
+                .set_title(&format!("PPPixel Studio — {}{dirty}", self.session.title));
+        }
+    }
+
+    fn notify_reload_records(&mut self, records: Vec<ReloadRecord>) {
+        for rec in records {
+            if !rec.ok {
+                self.ui_state.push_toast(
+                    ToastKind::Error,
+                    format!("热重载失败: {}", rec.rel_path),
+                    rec.message,
+                    None,
+                );
+                continue;
+            }
+            if rec.kind == HotReloadKind::Wgsl && rec.message.contains("queued") {
+                continue;
+            }
+            let focus_action = if rec.kind == HotReloadKind::Vox {
+                self.session
+                    .world
+                    .entities
+                    .iter()
+                    .find(|e| e.vox_asset.as_deref() == Some(rec.rel_path.as_str()))
+                    .map(|e| ("定位".to_string(), ToastAction::FocusEntity(e.id)))
+            } else {
+                None
+            };
+            let kind_label = match rec.kind {
+                HotReloadKind::Vox => "VOX 体素热更新",
+                HotReloadKind::StyleDna => "Style DNA 热更新",
+                HotReloadKind::Scene => "场景热更新",
+                HotReloadKind::Luau => "Luau 脚本热更新",
+                HotReloadKind::Wgsl => "WGSL 着色器热更新",
+            };
+            self.ui_state.push_toast(
+                ToastKind::HotReload,
+                format!("{kind_label} ({:.1}ms)", rec.elapsed_ms),
+                rec.rel_path,
+                focus_action,
+            );
+        }
+    }
+
+    fn process_pending_actions(&mut self) {
+        let actions = std::mem::take(&mut self.ui_state.pending_actions);
+        if actions.is_empty() {
+            return;
+        }
+        self.needs_redraw = true;
+        for action in actions {
+            match action {
+                UiAction::OpenProjectDialog => {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("选择 PPPixel 工程目录 (含 project.pppixel.json)")
+                        .pick_folder()
+                    {
+                        match StudioSession::open(&dir, None) {
+                            Ok(new_session) => {
+                                let title = new_session.title.clone();
+                                self.session = new_session;
+                                self.ui_state.show_welcome = false;
+                                self.ui_state.camera_anim = None;
+                                self.update_window_title();
+                                self.ui_state.push_toast(
+                                    ToastKind::Success,
+                                    format!("已打开工程: {title}"),
+                                    "Live Sync 磁盘热重载已激活",
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.push_toast(
+                                    ToastKind::Error,
+                                    "打开工程失败",
+                                    err,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                UiAction::OpenSceneFileDialog => {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("选择场景或归档文件")
+                        .add_filter("PPPixel Scene / Bundle", &["json", "pppak"])
+                        .pick_file()
+                    {
+                        match StudioSession::open(&file, None) {
+                            Ok(new_session) => {
+                                let title = new_session.title.clone();
+                                self.session = new_session;
+                                self.ui_state.show_welcome = false;
+                                self.update_window_title();
+                                self.ui_state.push_toast(
+                                    ToastKind::Success,
+                                    format!("已加载: {title}"),
+                                    file.display().to_string(),
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.push_toast(
+                                    ToastKind::Error,
+                                    "加载文件失败",
+                                    err,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                UiAction::NewProjectDialog {
+                    name,
+                    template,
+                    style,
+                } => {
+                    if let Some(parent_dir) = rfd::FileDialog::new()
+                        .set_title("选择新工程所在的父目录")
+                        .pick_folder()
+                    {
+                        let folder_name = sanitize_folder_name(&name);
+                        let target_dir = parent_dir.join(&folder_name);
+                        match StudioSession::create_project_on_disk(
+                            &target_dir,
+                            &name,
+                            &template,
+                            &style,
+                        ) {
+                            Ok(new_session) => {
+                                self.session = new_session;
+                                self.ui_state.show_welcome = false;
+                                self.update_window_title();
+                                self.ui_state.push_toast(
+                                    ToastKind::Success,
+                                    format!("已创建工程: {folder_name}"),
+                                    "已开启 Live Sync，现在可以直接连接 AI Agent 协同造物",
+                                    Some((
+                                        "打开目录".to_string(),
+                                        ToastAction::RevealPath(target_dir),
+                                    )),
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.push_toast(
+                                    ToastKind::Error,
+                                    "创建工程失败",
+                                    err,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                UiAction::SwitchTemplate(tpl) => {
+                    self.session = StudioSession::new_template(&tpl);
+                    self.ui_state.camera_anim = None;
+                    self.update_window_title();
+                    self.ui_state.push_toast(
+                        ToastKind::Info,
+                        format!("已切换示例模板: {tpl}"),
+                        "点击顶栏「▶ 试玩」即可实时体验",
+                        None,
+                    );
+                }
+                UiAction::SaveProject => {
+                    if self.session.is_template_session {
+                        self.ui_state.show_new_project_modal = true;
+                        self.ui_state.push_toast(
+                            ToastKind::Warning,
+                            "当前为内置内存模板",
+                            "请先新建本地工程目录以便保存与热重载",
+                            None,
+                        );
+                    } else {
+                        match self.session.save_project() {
+                            Ok(rev) => {
+                                self.update_window_title();
+                                self.ui_state.push_toast(
+                                    ToastKind::Success,
+                                    format!("保存成功 (rev {rev})"),
+                                    "已原子写入场景与 Style DNA",
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.push_toast(
+                                    ToastKind::Error,
+                                    "保存失败",
+                                    err,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                UiAction::ExportPppak { choose_path } => {
+                    let out_path = if choose_path {
+                        rfd::FileDialog::new()
+                            .set_title("导出 PPPAK v2 归档")
+                            .set_file_name("game.pppak")
+                            .add_filter("PPPixel Bundle", &["pppak"])
+                            .save_file()
+                    } else {
+                        Some(self.session.project_root.join("dist/game.pppak"))
+                    };
+                    if let Some(out) = out_path {
+                        match export_pppak_v2(&self.session.project_root, &out) {
+                            Ok(rep) => {
+                                let kb = rep.bytes as f64 / 1024.0;
+                                let summary = format!(
+                                    "已导出 PPPAK v{} ({kb:.1} KB, {} 个条目) -> {}",
+                                    rep.version,
+                                    rep.entry_count,
+                                    rep.out_path.display()
+                                );
+                                self.session.last_status = summary.clone();
+                                self.ui_state.last_export_summary = Some(summary);
+                                self.ui_state.last_export_path = Some(rep.out_path.clone());
+                                self.ui_state.push_toast(
+                                    ToastKind::Success,
+                                    "PPPAK v2 导出完成",
+                                    format!("{kb:.1} KB · {} 个资源条目", rep.entry_count),
+                                    Some((
+                                        "在文件夹显示".to_string(),
+                                        ToastAction::RevealPath(rep.out_path),
+                                    )),
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.push_toast(
+                                    ToastKind::Error,
+                                    "PPPAK 导出失败",
+                                    err,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                UiAction::ExportNative { choose_path } => {
+                    let out_dir = if choose_path {
+                        rfd::FileDialog::new()
+                            .set_title("选择独立原生游戏包输出目录")
+                            .pick_folder()
+                    } else {
+                        Some(self.session.project_root.join("dist/native_game"))
+                    };
+                    if let Some(dir) = out_dir {
+                        match export_native_game_bundle(&self.session.project_root, &dir) {
+                            Ok(rep) => {
+                                let summary = format!(
+                                    "独立原生游戏包导出完成 (含播放器: {}) -> {}",
+                                    if rep.player_binary_copied {
+                                        "是"
+                                    } else {
+                                        "仅归档"
+                                    },
+                                    rep.out_dir.display()
+                                );
+                                self.session.last_status = summary.clone();
+                                self.ui_state.last_export_summary = Some(summary);
+                                self.ui_state.last_export_path = Some(rep.out_dir.clone());
+                                self.ui_state.push_toast(
+                                    ToastKind::Success,
+                                    "原生桌面游戏包已就绪",
+                                    rep.out_dir.display().to_string(),
+                                    Some((
+                                        "打开目录".to_string(),
+                                        ToastAction::RevealPath(rep.out_dir),
+                                    )),
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.push_toast(
+                                    ToastKind::Error,
+                                    "原生游戏包导出失败",
+                                    err,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                UiAction::RevealInFileManager(path) => {
+                    reveal_in_file_manager(&path);
+                }
+                UiAction::FocusSelected => {
+                    if let Some(pos) = self.session.selected_world_pos() {
+                        let cam = &self.session.world.camera;
+                        self.ui_state.animate_camera_to(
+                            &self.session.world,
+                            [pos[0], pos[2]],
+                            cam.yaw_deg,
+                            cam.elevation_deg,
+                            cam.zoom.max(1.15),
+                        );
+                    }
+                }
+                UiAction::FocusEntity(eid) => {
+                    self.session.world.selected_entity = Some(eid);
+                    self.session.world.selected_light = None;
+                    if let Some(ent) = self.session.world.entities.iter().find(|e| e.id == eid) {
+                        let pos = ent.pos;
+                        let cam = &self.session.world.camera;
+                        self.ui_state.animate_camera_to(
+                            &self.session.world,
+                            [pos[0], pos[2]],
+                            cam.yaw_deg,
+                            cam.elevation_deg,
+                            cam.zoom.max(1.15),
+                        );
+                    }
+                }
+                UiAction::FocusLight(lid) => {
+                    self.session.world.selected_light = Some(lid);
+                    self.session.world.selected_entity = None;
+                    if let Some(light) = self.session.world.lights.iter().find(|l| l.id == lid) {
+                        let pos = light.pos;
+                        let cam = &self.session.world.camera;
+                        self.ui_state.animate_camera_to(
+                            &self.session.world,
+                            [pos[0], pos[2]],
+                            cam.yaw_deg,
+                            cam.elevation_deg,
+                            cam.zoom.max(1.15),
+                        );
+                    }
+                }
+                UiAction::ResetCamera => {
+                    let target = self
+                        .session
+                        .world
+                        .entities
+                        .first()
+                        .map(|e| [e.pos[0], e.pos[2]])
+                        .unwrap_or([10.0, 10.0]);
+                    self.ui_state
+                        .animate_camera_to(&self.session.world, target, 0.0, 46.0, 1.0);
+                }
+                UiAction::SetCameraPreset { yaw, elev } => {
+                    let cam = &self.session.world.camera;
+                    self.ui_state.animate_camera_to(
+                        &self.session.world,
+                        cam.target,
+                        yaw,
+                        elev,
+                        cam.zoom,
+                    );
+                }
+                UiAction::Undo => {
+                    if let Some(label) = self.session.undo() {
+                        self.ui_state
+                            .push_toast(ToastKind::Info, "已撤销", label, None);
+                    }
+                }
+                UiAction::Redo => {
+                    if let Some(label) = self.session.redo() {
+                        self.ui_state
+                            .push_toast(ToastKind::Info, "已重做", label, None);
+                    }
+                }
+                UiAction::DuplicateSelected => {
+                    if let Some(new_id) = self.session.duplicate_selected() {
+                        self.ui_state.push_toast(
+                            ToastKind::Info,
+                            "已复制对象",
+                            format!("新对象 #{new_id} 已偏移放置并选中"),
+                            None,
+                        );
+                    }
+                }
+                UiAction::DeleteSelected => {
+                    self.session.delete_selected();
+                }
+                UiAction::TogglePlay => match self.session.play_state {
+                    PlayState::Editing => {
+                        if let Err(err) = self.session.enter_play_mode() {
+                            self.ui_state.push_toast(
+                                ToastKind::Error,
+                                "启动试玩失败",
+                                err,
+                                None,
+                            );
+                        }
+                    }
+                    PlayState::Playing | PlayState::Paused => {
+                        self.session.toggle_pause();
+                    }
+                },
+                UiAction::StopPlay => {
+                    self.session.stop_play_mode();
+                    self.ui_state.push_toast(
+                        ToastKind::Info,
+                        "已退出试玩并无损回滚",
+                        "场景状态已恢复至试玩前快照",
+                        None,
+                    );
+                }
+                UiAction::StepPlayOnce => {
+                    if self.session.play_state == PlayState::Paused {
+                        let input = self.build_script_input();
+                        if let Err(err) = self.session.step_play_fixed(&input) {
+                            self.ui_state.push_toast(
+                                ToastKind::Error,
+                                "单步仿真出错",
+                                err,
+                                None,
+                            );
+                        }
+                    }
+                }
+                UiAction::ApplyStylePreset(preset) => {
+                    self.session.apply_style_preset(&preset);
+                    self.ui_state.push_toast(
+                        ToastKind::Success,
+                        format!("已切换风格: {preset}"),
+                        "OKLab 色板查找表已 1 帧实时重编译",
+                        None,
+                    );
+                }
+                UiAction::CopyToClipboard { text, toast_title } => {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.egui_ctx.copy_text(text);
+                    }
+                    self.ui_state.push_toast(
+                        ToastKind::Success,
+                        toast_title,
+                        "已写入系统剪贴板，可直接粘贴到 AI Coding Agent",
+                        None,
+                    );
+                }
+                UiAction::StartWindowDrag => {
+                    if let Some(gpu) = &self.gpu {
+                        let _ = gpu.window.drag_window();
+                    }
+                }
+            }
+        }
+    }
+
     fn build_script_input(&mut self) -> ScriptInput {
         let mut mx = 0.0f32;
         let mut mz = 0.0f32;
@@ -265,10 +719,18 @@ impl StudioApp {
             self.fps_mark = now;
         }
 
-        // 1. Poll live filesystem hot reload (.vox / style.dna.json / .scene.json / .luau / .wgsl)
-        self.session.poll_hot_reload();
+        // 1. Poll live filesystem hot reload & show AI Sync Toasts
+        let reloaded = self.session.poll_hot_reload();
+        if !reloaded.is_empty() {
+            self.notify_reload_records(reloaded);
+        }
+        self.session.prune_expired_highlights();
+        self.ui_state.prune_toasts();
 
-        // 2. Step deterministic Luau + Physics in Play mode
+        // 2. Smooth camera easing animation (ViewCube / Focus / Reset)
+        self.ui_state.step_camera_anim(&mut self.session.world, dt);
+
+        // 3. Step deterministic Luau + Physics in Play mode
         if self.session.play_state == PlayState::Playing {
             let input = self.build_script_input();
             self.session.tick_play(dt, &input);
@@ -276,13 +738,19 @@ impl StudioApp {
             self.just_pressed.clear();
         }
 
+        let wgsl_records = if let Some(gpu) = self.gpu.as_mut() {
+            self.session
+                .flush_wgsl_reloads(&mut gpu.pixel_renderer, &gpu.device)
+        } else {
+            return;
+        };
+        if !wgsl_records.is_empty() {
+            self.notify_reload_records(wgsl_records);
+        }
+
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
-
-        // 3. Flush queued WGSL shader hot-reloads straight into PixelRenderer
-        self.session
-            .flush_wgsl_reloads(&mut gpu.pixel_renderer, &gpu.device);
 
         // 4. Resize offscreen 3D viewport texture if central pane changed
         gpu.ensure_viewport_size(self.desired_vp_size[0], self.desired_vp_size[1]);
@@ -309,7 +777,7 @@ impl StudioApp {
             draw_director_ui(
                 ctx,
                 &mut self.session,
-                &mut self.active_gizmo_axis,
+                &mut self.ui_state,
                 &mut self.desired_vp_size,
                 vp_tex_id,
                 vp_w,
@@ -365,9 +833,9 @@ impl StudioApp {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.06,
-                            b: 0.08,
+                            r: 0.04,
+                            g: 0.047,
+                            b: 0.063,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -385,6 +853,10 @@ impl StudioApp {
         for id in &full_output.textures_delta.free {
             gpu.egui_renderer.free_texture(id);
         }
+
+        self.needs_redraw = false;
+        // 8. Execute deferred UI actions (file dialogs, exports, camera animations, undo/redo)
+        self.process_pending_actions();
     }
 }
 
@@ -393,9 +865,20 @@ impl ApplicationHandler for StudioApp {
         if self.gpu.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title(format!("PPPixel Studio v3 — {}", self.session.title))
-            .with_inner_size(LogicalSize::new(1440.0, 860.0));
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title(format!("PPPixel Studio — {}", self.session.title))
+            .with_inner_size(LogicalSize::new(1500.0, 880.0))
+            .with_min_inner_size(LogicalSize::new(960.0, 600.0));
+
+        #[cfg(target_os = "macos")]
+        {
+            attrs = attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true);
+        }
+
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 let window = Arc::new(window);
@@ -419,40 +902,124 @@ impl ApplicationHandler for StudioApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let consumed = if let Some(gpu) = self.gpu.as_mut() {
-            gpu.egui_state.on_window_event(&gpu.window, &event).consumed
+        let (consumed, wants_keyboard) = if let Some(gpu) = self.gpu.as_mut() {
+            let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
+            if resp.repaint {
+                self.needs_redraw = true;
+            }
+            (resp.consumed, gpu.egui_ctx.wants_keyboard_input())
         } else {
-            false
+            (false, false)
         };
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods;
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     if new_size.width > 0 && new_size.height > 0 {
                         gpu.config.width = new_size.width;
                         gpu.config.height = new_size.height;
                         gpu.surface.configure(&gpu.device, &gpu.config);
+                        self.needs_redraw = true;
                     }
                 }
+            }
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. } => {
+                self.needs_redraw = true;
             }
             WindowEvent::KeyboardInput {
                 event: key_ev, ..
             } => {
+                self.needs_redraw = true;
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
+                    let mod_state = self.modifiers.state();
+                    let primary_mod = if cfg!(target_os = "macos") {
+                        mod_state.super_key()
+                    } else {
+                        mod_state.control_key()
+                    };
                     match key_ev.state {
                         ElementState::Pressed => {
-                            if !consumed && self.session.play_state == PlayState::Editing {
+                            // Global Cmd/Ctrl shortcuts
+                            if primary_mod {
                                 match code {
-                                    KeyCode::KeyW => self.session.gizmo_tool = GizmoTool::Translate,
+                                    KeyCode::KeyK => {
+                                        self.ui_state.show_cmd_palette =
+                                            !self.ui_state.show_cmd_palette;
+                                        if self.ui_state.show_cmd_palette {
+                                            self.ui_state.cmd_focus_input = true;
+                                            self.ui_state.cmd_query.clear();
+                                            self.ui_state.cmd_selected_idx = 0;
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyS => {
+                                        self.ui_state.queue(UiAction::SaveProject);
+                                        return;
+                                    }
+                                    KeyCode::KeyO => {
+                                        self.ui_state.queue(UiAction::OpenProjectDialog);
+                                        return;
+                                    }
+                                    KeyCode::KeyZ => {
+                                        if mod_state.shift_key() {
+                                            self.ui_state.queue(UiAction::Redo);
+                                        } else {
+                                            self.ui_state.queue(UiAction::Undo);
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::KeyY => {
+                                        self.ui_state.queue(UiAction::Redo);
+                                        return;
+                                    }
+                                    KeyCode::KeyD if !wants_keyboard => {
+                                        self.ui_state.queue(UiAction::DuplicateSelected);
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if code == KeyCode::Escape {
+                                if self.ui_state.show_cmd_palette {
+                                    self.ui_state.show_cmd_palette = false;
+                                } else if self.ui_state.show_welcome {
+                                    self.ui_state.show_welcome = false;
+                                } else if self.ui_state.show_agent_modal {
+                                    self.ui_state.show_agent_modal = false;
+                                } else if self.ui_state.show_export_modal {
+                                    self.ui_state.show_export_modal = false;
+                                } else if self.ui_state.show_new_project_modal {
+                                    self.ui_state.show_new_project_modal = false;
+                                } else if self.session.play_state != PlayState::Editing {
+                                    self.ui_state.queue(UiAction::StopPlay);
+                                }
+                            } else if !consumed
+                                && !wants_keyboard
+                                && self.session.play_state == PlayState::Editing
+                            {
+                                match code {
+                                    KeyCode::KeyW => {
+                                        self.session.gizmo_tool = GizmoTool::Translate
+                                    }
                                     KeyCode::KeyE => self.session.gizmo_tool = GizmoTool::RotateY,
                                     KeyCode::KeyR => self.session.gizmo_tool = GizmoTool::Scale,
+                                    KeyCode::KeyF => {
+                                        self.ui_state.queue(UiAction::FocusSelected);
+                                    }
                                     KeyCode::Delete | KeyCode::Backspace => {
                                         self.session.delete_selected()
                                     }
                                     _ => {}
                                 }
                             }
+
                             if self.keys.insert(code) {
                                 if let Some(name) = keycode_name(code) {
                                     self.just_pressed.insert(name.to_string());
@@ -472,644 +1039,71 @@ impl ApplicationHandler for StudioApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
-            gpu.window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let continuous = self.ui_state.needs_continuous_redraw(&self.session)
+            || !self.ui_state.pending_actions.is_empty();
+        if continuous || self.needs_redraw {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        } else {
+            let next = Instant::now() + Duration::from_millis(90);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_director_ui(
-    ctx: &egui::Context,
-    session: &mut StudioSession,
-    active_gizmo_axis: &mut Option<GizmoAxis>,
-    desired_vp_size: &mut [u32; 2],
-    vp_tex_id: egui::TextureId,
-    vp_w: u32,
-    vp_h: u32,
-    backend_name: &str,
-    fps: f32,
-) {
-    // 1. Top StyleDnaBar & Play/Export Toolbar
-    egui::TopBottomPanel::top("director_top_bar").show(ctx, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("PPPixel Studio v3");
-            ui.separator();
-
-            match session.play_state {
-                PlayState::Editing => {
-                    if ui.button("▶ Play").clicked() {
-                        if let Err(e) = session.enter_play_mode() {
-                            session.last_status = e;
-                        }
-                    }
-                }
-                PlayState::Playing | PlayState::Paused => {
-                    let pause_label = if session.play_state == PlayState::Playing {
-                        "⏸ Pause"
-                    } else {
-                        "▶ Resume"
-                    };
-                    if ui.button(pause_label).clicked() {
-                        session.toggle_pause();
-                    }
-                    if ui.button("⏹ Stop & Rollback").clicked() {
-                        session.stop_play_mode();
-                    }
-                }
+fn sanitize_folder_name(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
             }
-
-            ui.separator();
-            ui.selectable_value(&mut session.gizmo_tool, GizmoTool::Translate, "Move [W]");
-            ui.selectable_value(&mut session.gizmo_tool, GizmoTool::RotateY, "Rotate [E]");
-            ui.selectable_value(&mut session.gizmo_tool, GizmoTool::Scale, "Scale [R]");
-            ui.checkbox(&mut session.gizmo_snap, "Snap");
-
-            ui.separator();
-            ui.label("Style:");
-            for preset in ["cozy-pastel", "neon-noir", "dungeon-ember"] {
-                if ui.small_button(preset).clicked() {
-                    session.apply_style_preset(preset);
-                }
-            }
-
-            ui.separator();
-            ui.label("Night:");
-            if ui
-                .add(egui::Slider::new(&mut session.world.settings.night, 0.0..=1.0).fixed_decimals(2))
-                .changed()
-            {
-                session.dirty = true;
-            }
-            if ui
-                .checkbox(&mut session.world.style.voxel_gi.enabled, "Voxel GI")
-                .changed()
-            {
-                session.dirty = true;
-            }
-
-            egui::ComboBox::from_id_salt("debug_view_combo")
-                .selected_text(format!("{:?}", session.world.settings.debug_view))
-                .width(84.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut session.world.settings.debug_view, DebugView::Lit, "Lit");
-                    ui.selectable_value(
-                        &mut session.world.settings.debug_view,
-                        DebugView::Normals,
-                        "Normals",
-                    );
-                    ui.selectable_value(
-                        &mut session.world.settings.debug_view,
-                        DebugView::Depth,
-                        "Depth",
-                    );
-                    ui.selectable_value(
-                        &mut session.world.settings.debug_view,
-                        DebugView::Albedo,
-                        "Albedo",
-                    );
-                });
-
-            ui.separator();
-            let save_label = if session.dirty { "💾 Save*" } else { "💾 Save" };
-            if ui.button(save_label).clicked() {
-                if let Err(e) = session.save_project() {
-                    session.last_status = e;
-                }
-            }
-            if ui.button("📦 Export PPPAK").clicked() {
-                let out = session.project_root.join("dist/game.pppak");
-                match export_pppak_v2(&session.project_root, &out) {
-                    Ok(rep) => {
-                        session.last_status = format!(
-                            "Exported PPPAK v{} ({} bytes, {} entries) -> {}",
-                            rep.version,
-                            rep.bytes,
-                            rep.entry_count,
-                            rep.out_path.display()
-                        );
-                    }
-                    Err(e) => session.last_status = format!("PPPAK export failed: {e}"),
-                }
-            }
-            if ui.button("🚀 Export Native").clicked() {
-                let out_dir = session.project_root.join("dist/native_game");
-                match export_native_game_bundle(&session.project_root, &out_dir) {
-                    Ok(rep) => {
-                        session.last_status = format!(
-                            "Exported Native Bundle (player_bin={}) -> {}",
-                            rep.player_binary_copied,
-                            rep.out_dir.display()
-                        );
-                    }
-                    Err(e) => session.last_status = format!("Native export failed: {e}"),
-                }
-            }
-        });
-    });
-
-    // 2. Bottom Status & Hot-Reload Bar
-    egui::TopBottomPanel::bottom("director_status_bar").show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            let rev = session.manifest.as_ref().map(|m| m.revision).unwrap_or(0);
-            ui.label(format!(
-                "{:?} | {:.0} FPS | {}x{} | rev {} | {}",
-                session.play_state,
-                fps,
-                session.world.style.camera.virtual_resolution[0],
-                session.world.style.camera.virtual_resolution[1],
-                rev,
-                backend_name
-            ));
-            ui.separator();
-            ui.label(&session.last_status);
-        });
-    });
-
-    // 3. Left Panel — SceneHierarchy & VOX Assets
-    egui::SidePanel::left("scene_hierarchy")
-        .default_width(240.0)
-        .show(ctx, |ui| {
-            ui.heading("Scene Hierarchy");
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("+ Crate").clicked() {
-                    session.spawn_prefab_entity(VoxelPrefab::Crate);
-                }
-                if ui.small_button("+ Hero").clicked() {
-                    session.spawn_prefab_entity(VoxelPrefab::Hero);
-                }
-                if ui.small_button("+ Light").clicked() {
-                    session.spawn_point_light();
-                }
-                if ui.small_button("Delete").clicked() {
-                    session.delete_selected();
-                }
-            });
-            ui.separator();
-
-            egui::ScrollArea::vertical()
-                .max_height(340.0)
-                .show(ui, |ui| {
-                    ui.strong(format!("Entities ({})", session.world.entities.len()));
-                    for ent in &session.world.entities {
-                        let selected = session.world.selected_entity == Some(ent.id);
-                        let badge = if ent.vox_asset.is_some() {
-                            "[VOX]"
-                        } else {
-                            "[PRE]"
-                        };
-                        if ui
-                            .selectable_label(selected, format!("#{} {} {}", ent.id, badge, ent.name))
-                            .clicked()
-                        {
-                            session.world.selected_entity = Some(ent.id);
-                            session.world.selected_light = None;
-                        }
-                    }
-                    ui.separator();
-                    ui.strong(format!("Point Lights ({})", session.world.lights.len()));
-                    for light in &session.world.lights {
-                        let selected = session.world.selected_light == Some(light.id);
-                        if ui
-                            .selectable_label(selected, format!("L#{} {}", light.id, light.name))
-                            .clicked()
-                        {
-                            session.world.selected_light = Some(light.id);
-                            session.world.selected_entity = None;
-                        }
-                    }
-                });
-
-            ui.separator();
-            ui.strong(format!("VOX Assets ({})", session.available_vox_assets.len()));
-            let vox_list = session.available_vox_assets.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("vox_assets_scroll")
-                .show(ui, |ui| {
-                    for rel in vox_list {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("+").clicked() {
-                                if let Err(e) = session.spawn_vox_entity(&rel) {
-                                    session.last_status = e;
-                                }
-                            }
-                            ui.label(rel);
-                        });
-                    }
-                });
-        });
-
-    // 4. Right Panel — Inspector & Style DNA Live Controls
-    egui::SidePanel::right("director_inspector")
-        .default_width(280.0)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Inspector");
-                if let Some(eid) = session.world.selected_entity {
-                    if let Some(ent) = session.world.entities.iter_mut().find(|e| e.id == eid) {
-                        ui.label(format!("Entity #{eid}"));
-                        if ui.text_edit_singleline(&mut ent.name).changed() {
-                            session.dirty = true;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Pos:");
-                            let cx = ui
-                                .add(egui::DragValue::new(&mut ent.pos[0]).speed(0.05).prefix("X:"))
-                                .changed();
-                            let cy = ui
-                                .add(egui::DragValue::new(&mut ent.pos[1]).speed(0.05).prefix("Y:"))
-                                .changed();
-                            let cz = ui
-                                .add(egui::DragValue::new(&mut ent.pos[2]).speed(0.05).prefix("Z:"))
-                                .changed();
-                            if cx || cy || cz {
-                                session.dirty = true;
-                            }
-                        });
-                        if ui
-                            .add(egui::Slider::new(&mut ent.yaw_deg, 0.0..=360.0).text("Yaw°"))
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(egui::Slider::new(&mut ent.scale, 0.2..=4.0).text("Scale"))
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(egui::Slider::new(&mut ent.emissive, 0.0..=2.0).text("Emissive"))
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui.color_edit_button_rgb(&mut ent.color).changed() {
-                            session.dirty = true;
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut ent.active, "Active").changed() {
-                                session.dirty = true;
-                            }
-                            if ui.checkbox(&mut ent.solid, "Solid").changed() {
-                                session.dirty = true;
-                            }
-                        });
-                        if let Some(ref vox_path) = ent.vox_asset {
-                            ui.label(format!("VOX: {vox_path}"));
-                        }
-                    }
-                } else if let Some(lid) = session.world.selected_light {
-                    if let Some(light) = session.world.lights.iter_mut().find(|l| l.id == lid) {
-                        ui.label(format!("PointLight #{lid}"));
-                        if ui.text_edit_singleline(&mut light.name).changed() {
-                            session.dirty = true;
-                        }
-                        ui.horizontal(|ui| {
-                            let cx = ui
-                                .add(egui::DragValue::new(&mut light.pos[0]).speed(0.05).prefix("X:"))
-                                .changed();
-                            let cy = ui
-                                .add(egui::DragValue::new(&mut light.pos[1]).speed(0.05).prefix("Y:"))
-                                .changed();
-                            let cz = ui
-                                .add(egui::DragValue::new(&mut light.pos[2]).speed(0.05).prefix("Z:"))
-                                .changed();
-                            if cx || cy || cz {
-                                session.dirty = true;
-                            }
-                        });
-                        if ui
-                            .add(egui::Slider::new(&mut light.radius, 0.5..=20.0).text("Radius"))
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(egui::Slider::new(&mut light.intensity, 0.0..=5.0).text("Intensity"))
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui.color_edit_button_rgb(&mut light.color).changed() {
-                            session.dirty = true;
-                        }
-                    }
-                } else {
-                    ui.label("Select an entity or light in Scene Hierarchy or Viewport.");
-                }
-
-                ui.separator();
-                egui::CollapsingHeader::new("Style DNA Live Tuning")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut session.world.style.scale.vox_per_meter,
-                                    4.0..=64.0,
-                                )
-                                .text("Vox/m"),
-                            )
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut session.world.style.voxel_gi.gi_intensity,
-                                    0.0..=2.0,
-                                )
-                                .text("GI Intensity"),
-                            )
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut session.world.style.voxel_gi.emissive_boost,
-                                    0.0..=4.0,
-                                )
-                                .text("GI Emissive"),
-                            )
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut session.world.style.pixel_compression.dither_strength,
-                                    0.0..=1.0,
-                                )
-                                .text("Dither"),
-                            )
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut session.world.style.pixel_compression.silhouette_outline_px,
-                                    0..=2,
-                                )
-                                .text("Outline px"),
-                            )
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut session.world.settings.sun_azimuth_deg,
-                                    0.0..=360.0,
-                                )
-                                .text("Sun Azim°"),
-                            )
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut session.world.settings.sun_elevation_deg,
-                                    10.0..=88.0,
-                                )
-                                .text("Sun Elev°"),
-                            )
-                            .changed()
-                        {
-                            session.dirty = true;
-                        }
-                    });
-
-                if !session.reload_log.is_empty() {
-                    ui.separator();
-                    egui::CollapsingHeader::new(format!(
-                        "Hot Reload Log ({})",
-                        session.reload_log.len()
-                    ))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        for rec in session.reload_log.iter().rev().take(8) {
-                            let color = if rec.ok {
-                                Color32::LIGHT_GREEN
-                            } else {
-                                Color32::LIGHT_RED
-                            };
-                            ui.colored_label(
-                                color,
-                                format!("[{:.1}ms] {} {}", rec.elapsed_ms, rec.rel_path, rec.message),
-                            );
-                        }
-                    });
-                }
-            });
-        });
-
-    // 5. Central 3D Viewport + Interactive 3D Transform Gizmo
-    egui::CentralPanel::default().show(ctx, |ui| {
-        let avail = ui.available_size();
-        let target_w = (avail.x.max(160.0) * ctx.pixels_per_point()).round() as u32;
-        let target_h = (avail.y.max(120.0) * ctx.pixels_per_point()).round() as u32;
-        *desired_vp_size = [target_w.clamp(160, 2048), target_h.clamp(120, 1440)];
-
-        let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        ui.painter().image(
-            vp_tex_id,
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-
-        // Camera orbit (right-drag), pan (middle-drag), and zoom (scroll)
-        if response.hovered() {
-            let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-            if scroll_y.abs() > 0.1 {
-                session.world.camera.zoom =
-                    (session.world.camera.zoom * (1.0 + scroll_y * 0.0015)).clamp(0.35, 3.5);
-            }
-        }
-        if response.dragged_by(egui::PointerButton::Secondary) {
-            let d = response.drag_delta();
-            session.world.camera.yaw_deg =
-                (session.world.camera.yaw_deg - d.x * 0.45).rem_euclid(360.0);
-            session.world.camera.elevation_deg =
-                (session.world.camera.elevation_deg + d.y * 0.35).clamp(12.0, 86.0);
-        }
-        if response.dragged_by(egui::PointerButton::Middle) {
-            let d = response.drag_delta();
-            let yaw = session.world.camera.yaw_deg.to_radians();
-            let pan_speed = 0.015 / session.world.camera.zoom.max(0.35);
-            let right = [yaw.cos(), -yaw.sin()];
-            let fwd = [-yaw.sin(), -yaw.cos()];
-            session.world.camera.target[0] -= (d.x * right[0] - d.y * fwd[0]) * pan_speed;
-            session.world.camera.target[1] -= (d.x * right[1] - d.y * fwd[1]) * pan_speed;
-        }
-
-        // Draw & interact with 3D Transform Gizmo over selected entity
-        let mut gizmo_consumed_click = false;
-        if session.play_state == PlayState::Editing {
-            if let Some(eid) = session.world.selected_entity {
-                if let Some(ent_pos) = session
-                    .world
-                    .entities
-                    .iter()
-                    .find(|e| e.id == eid)
-                    .map(|e| [e.pos[0], e.pos[1] + 0.5, e.pos[2]])
-                {
-                    gizmo_consumed_click = draw_and_handle_gizmo(
-                        ui,
-                        rect,
-                        &response,
-                        session,
-                        active_gizmo_axis,
-                        eid,
-                        ent_pos,
-                        vp_w,
-                        vp_h,
-                    );
-                }
-            }
-
-            // Click-to-pick entity in viewport
-            if !gizmo_consumed_click && response.clicked_by(egui::PointerButton::Primary) {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    let u = (pos.x - rect.left()) / rect.width().max(1.0);
-                    let v = (pos.y - rect.top()) / rect.height().max(1.0);
-                    session.world.selected_entity = session.pick_entity_at_uv(u, v, vp_w, vp_h);
-                    if session.world.selected_entity.is_some() {
-                        session.world.selected_light = None;
-                    }
-                }
-            }
-        }
-    });
+        })
+        .collect();
+    if clean.is_empty() {
+        "pppixel_game".to_string()
+    } else {
+        clean
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_and_handle_gizmo(
-    ui: &egui::Ui,
-    rect: Rect,
-    response: &egui::Response,
-    session: &mut StudioSession,
-    active_axis: &mut Option<GizmoAxis>,
-    entity_id: u32,
-    anchor_world: [f32; 3],
-    vp_w: u32,
-    vp_h: u32,
-) -> bool {
-    let to_screen = |wpos: [f32; 3]| -> Option<Pos2> {
-        let [u, v] = session.project_world_to_uv(wpos, vp_w, vp_h)?;
-        Some(Pos2::new(
-            rect.left() + u * rect.width(),
-            rect.top() + v * rect.height(),
-        ))
-    };
-    let Some(origin) = to_screen(anchor_world) else {
-        return false;
-    };
-    let painter = ui.painter_at(rect);
-
-    let axis_len = 1.15f32;
-    let x_end = to_screen([anchor_world[0] + axis_len, anchor_world[1], anchor_world[2]])
-        .unwrap_or(origin + Vec2::new(48.0, 0.0));
-    let y_end = to_screen([anchor_world[0], anchor_world[1] + axis_len, anchor_world[2]])
-        .unwrap_or(origin + Vec2::new(0.0, -48.0));
-    let z_end = to_screen([anchor_world[0], anchor_world[1], anchor_world[2] + axis_len])
-        .unwrap_or(origin + Vec2::new(-34.0, 28.0));
-
-    match session.gizmo_tool {
-        GizmoTool::Translate => {
-            painter.line_segment([origin, x_end], Stroke::new(2.5_f32, Color32::from_rgb(235, 78, 78)));
-            painter.circle_filled(x_end, 5.5, Color32::from_rgb(235, 78, 78));
-            painter.line_segment([origin, y_end], Stroke::new(2.5_f32, Color32::from_rgb(86, 224, 112)));
-            painter.circle_filled(y_end, 5.5, Color32::from_rgb(86, 224, 112));
-            painter.line_segment([origin, z_end], Stroke::new(2.5_f32, Color32::from_rgb(86, 156, 248)));
-            painter.circle_filled(z_end, 5.5, Color32::from_rgb(86, 156, 248));
-            painter.circle_filled(origin, 5.0, Color32::from_rgb(245, 220, 96));
-        }
-        GizmoTool::RotateY => {
-            painter.circle_stroke(origin, 42.0, Stroke::new(2.5_f32, Color32::from_rgb(248, 210, 84)));
-            painter.circle_filled(origin, 4.5, Color32::from_rgb(248, 210, 84));
-        }
-        GizmoTool::Scale => {
-            painter.rect_stroke(
-                Rect::from_center_size(origin, Vec2::splat(32.0)),
-                2.0,
-                Stroke::new(2.2_f32, Color32::from_rgb(94, 228, 245)),
-                egui::StrokeKind::Middle,
-            );
-            painter.circle_filled(origin, 5.0, Color32::from_rgb(94, 228, 245));
+fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        if path.is_dir() {
+            let _ = Command::new("open").arg(path).spawn();
+        } else {
+            let _ = Command::new("open").arg("-R").arg(path).spawn();
         }
     }
-
-    if response.drag_started_by(egui::PointerButton::Primary) {
-        if let Some(p) = response.interact_pointer_pos() {
-            *active_axis = match session.gizmo_tool {
-                GizmoTool::Translate => {
-                    if p.distance(x_end) < 16.0 {
-                        Some(GizmoAxis::X)
-                    } else if p.distance(y_end) < 16.0 {
-                        Some(GizmoAxis::Y)
-                    } else if p.distance(z_end) < 16.0 {
-                        Some(GizmoAxis::Z)
-                    } else if p.distance(origin) < 16.0 {
-                        Some(GizmoAxis::XZ)
-                    } else {
-                        None
-                    }
-                }
-                GizmoTool::RotateY => (p.distance(origin) < 52.0).then_some(GizmoAxis::Y),
-                GizmoTool::Scale => (p.distance(origin) < 32.0).then_some(GizmoAxis::XZ),
-            };
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_dir() {
+            let _ = Command::new("explorer").arg(path).spawn();
+        } else {
+            let _ = Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
         }
     }
-
-    let mut consumed = false;
-    if response.dragged_by(egui::PointerButton::Primary) {
-        if let Some(axis) = *active_axis {
-            consumed = true;
-            let d = response.drag_delta();
-            let scale_world = 0.014 / session.world.camera.zoom.max(0.35);
-            let world_delta = match axis {
-                GizmoAxis::X => {
-                    let dir = (x_end - origin).normalized();
-                    Vec3::new((d.x * dir.x + d.y * dir.y) * scale_world, 0.0, 0.0)
-                }
-                GizmoAxis::Y => {
-                    let dir = (y_end - origin).normalized();
-                    Vec3::new(0.0, (d.x * dir.x + d.y * dir.y) * scale_world, 0.0)
-                }
-                GizmoAxis::Z => {
-                    let dir = (z_end - origin).normalized();
-                    Vec3::new(0.0, 0.0, (d.x * dir.x + d.y * dir.y) * scale_world)
-                }
-                GizmoAxis::XZ => {
-                    let yaw = session.world.camera.yaw_deg.to_radians();
-                    let right = [yaw.cos(), -yaw.sin()];
-                    let fwd = [-yaw.sin(), -yaw.cos()];
-                    Vec3::new(
-                        (d.x * right[0] - d.y * fwd[0]) * scale_world,
-                        0.0,
-                        (d.x * right[1] - d.y * fwd[1]) * scale_world,
-                    )
-                }
-            };
-            session.apply_gizmo_drag(entity_id, axis, world_delta, [d.x, d.y]);
-        }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = Command::new("xdg-open").arg(target).spawn();
     }
-    if response.drag_stopped() {
-        *active_axis = None;
-    }
-    consumed
 }
 
 fn keycode_name(code: KeyCode) -> Option<&'static str> {
@@ -1135,13 +1129,13 @@ pub fn run_studio_window(
     source_path: Option<PathBuf>,
     scene_override: Option<String>,
 ) -> Result<(), String> {
+    let launched_without_path = source_path.is_none();
     let session = match source_path {
         Some(path) => StudioSession::open(&path, scene_override.as_deref())?,
         None => StudioSession::new_template("arpg"),
     };
     let event_loop = EventLoop::new().map_err(|e| format!("Failed to create event loop: {e}"))?;
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = StudioApp::new(session);
+    let mut app = StudioApp::new(session, launched_without_path);
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("Studio event loop failed: {e}"))?;

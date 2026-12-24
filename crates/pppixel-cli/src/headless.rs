@@ -1,8 +1,9 @@
 use std::io::Cursor;
 use std::time::Instant;
 
-use pppixel_core::{sha256_hex, DebugView, World};
+use pppixel_core::{sha256_hex, DebugView, World, FIXED_PHYSICS_DT};
 use pppixel_gfx::PixelRenderer;
+use pppixel_script::{step_world_fixed, LuauRuntime, ScriptConfig, ScriptInput};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::CliFailure;
@@ -35,6 +36,9 @@ pub struct CaptureOptions {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub disable_gi: bool,
+    pub frames: u32,
+    pub seed: u64,
+    pub script_source: Option<String>,
 }
 
 impl Default for CaptureOptions {
@@ -45,6 +49,9 @@ impl Default for CaptureOptions {
             width: None,
             height: None,
             disable_gi: false,
+            frames: 0,
+            seed: 1,
+            script_source: None,
         }
     }
 }
@@ -176,6 +183,63 @@ impl HeadlessRenderer {
         world.settings.virtual_height = req_h;
         if opts.disable_gi {
             world.style.voxel_gi.enabled = false;
+        }
+
+        world.sim_epoch = opts.seed;
+        self.renderer
+            .reset_gpu_particles(&self.queue, opts.seed, opts.seed.wrapping_add(1));
+
+        if opts.frames > 0 {
+            if let Some(ref script_src) = opts.script_source {
+                let mut rt = LuauRuntime::from_source(
+                    script_src,
+                    ScriptConfig {
+                        seed: opts.seed,
+                        ..ScriptConfig::default()
+                    },
+                )
+                .map_err(|e| {
+                    CliFailure::sim_error(
+                        format!("Failed to initialize Luau script during capture: {e}"),
+                        "Fix script syntax or runtime error.",
+                    )
+                })?;
+                let init_out = rt.call_init(&world).map_err(|e| {
+                    CliFailure::sim_error(
+                        format!("Luau on_init failed during capture: {e}"),
+                        "Check on_init() in your scene script.",
+                    )
+                })?;
+                if !init_out.commands.is_empty() {
+                    world.apply_commands(&init_out.commands);
+                }
+                let input = ScriptInput::default();
+                for _ in 0..opts.frames {
+                    step_world_fixed(&mut world, &mut rt, &input).map_err(|e| {
+                        CliFailure::sim_error(
+                            format!("Luau on_fixed_update failed during capture: {e}"),
+                            "Check on_fixed_update() in your scene script.",
+                        )
+                    })?;
+                    self.renderer.step_gpu_sim_only(
+                        &self.device,
+                        &self.queue,
+                        &world,
+                        FIXED_PHYSICS_DT,
+                    );
+                }
+            } else {
+                for _ in 0..opts.frames {
+                    world.time += FIXED_PHYSICS_DT;
+                    world.step_fixed(FIXED_PHYSICS_DT);
+                    self.renderer.step_gpu_sim_only(
+                        &self.device,
+                        &self.queue,
+                        &world,
+                        FIXED_PHYSICS_DT,
+                    );
+                }
+            }
         }
 
         let (out_w, out_h, out_rgba, draw_calls) = match opts.mode {

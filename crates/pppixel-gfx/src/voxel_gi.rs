@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Vec3};
+use glam::Vec3;
 use pppixel_core::{MaterialType, VoxelGiConfig, World, WorldTransform};
 use wgpu::util::DeviceExt;
 
@@ -154,14 +154,13 @@ impl VoxelGiCpuGrid {
             if !ent.active {
                 continue;
             }
-            let wt = xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-                pos: ent.pos,
-                yaw_deg: ent.yaw_deg,
-                scale: ent.scale,
-            });
+            let wt = xforms
+                .get(&ent.id)
+                .copied()
+                .unwrap_or_else(|| WorldTransform::from_entity(ent));
             let scale = wt.scale.clamp(0.3, 3.0);
             if let Some(model) = world.resolve_entity_vox(ent) {
-                let rot = Mat3::from_rotation_y(wt.yaw_deg.to_radians());
+                let rot = wt.quat();
                 let step = (model.voxels.len() / 2048).max(1);
                 let cell_m = vox_size_m * scale;
                 for v in model.voxels.iter().step_by(step) {
@@ -390,6 +389,7 @@ pub struct VoxelGiPass {
     uniform_buf_b0: wgpu::Buffer,
     uniform_buf_b1: wgpu::Buffer,
     occ_tex: wgpu::Texture,
+    pub(crate) occ_view: wgpu::TextureView,
     emissive_tex: wgpu::Texture,
     radiance_a: wgpu::Texture,
     radiance_b: wgpu::Texture,
@@ -426,6 +426,7 @@ impl VoxelGiPass {
         let dims = clamp_gi_dims(initial_dims);
         let (occ_tex, emissive_tex, radiance_a, radiance_b, radiance_view, bg_bounce0, bg_bounce1) =
             create_gi_textures_and_bgs(device, &bgl, &uniform_buf_b0, &uniform_buf_b1, dims);
+        let occ_view = occ_tex.create_view(&Default::default());
         let cpu_grid = VoxelGiCpuGrid::new(dims, [0.0; 3], voxel_size);
 
         Self {
@@ -434,6 +435,7 @@ impl VoxelGiPass {
             uniform_buf_b0,
             uniform_buf_b1,
             occ_tex,
+            occ_view,
             emissive_tex,
             radiance_a,
             radiance_b,
@@ -489,6 +491,7 @@ impl VoxelGiPass {
             let (occ, em, ra, rb, rv, bg0, bg1) =
                 create_gi_textures_and_bgs(device, &self.bgl, &self.uniform_buf_b0, &self.uniform_buf_b1, target_dims);
             self.occ_tex = occ;
+            self.occ_view = self.occ_tex.create_view(&Default::default());
             self.emissive_tex = em;
             self.radiance_a = ra;
             self.radiance_b = rb;
@@ -696,7 +699,14 @@ fn compute_gi_scene_signature(
         h = fnv1a_u64(h, &ent.id.to_le_bytes());
         if let Some(wt) = xforms.get(&ent.id) {
             for v in [
-                wt.pos[0], wt.pos[1], wt.pos[2], wt.yaw_deg, wt.scale, ent.emissive,
+                wt.pos[0],
+                wt.pos[1],
+                wt.pos[2],
+                wt.yaw_deg,
+                wt.pitch_deg,
+                wt.roll_deg,
+                wt.scale,
+                ent.emissive,
             ] {
                 h = fnv1a_u64(h, &v.to_bits().to_le_bytes());
             }

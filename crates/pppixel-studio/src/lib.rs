@@ -1,6 +1,7 @@
 pub mod export;
 pub mod hot_reload;
 pub mod session;
+pub mod ui;
 pub mod app;
 
 pub use app::run_studio_window;

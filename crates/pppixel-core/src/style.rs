@@ -224,6 +224,14 @@ pub struct PaletteConfig {
     pub warm_highlight_shift: [f32; 3],
     #[serde(default = "default_cool_shadow_shift")]
     pub cool_shadow_shift: [f32; 3],
+    #[serde(default = "default_dusk_highlight_shift")]
+    pub dusk_highlight_shift: [f32; 3],
+    #[serde(default = "default_dusk_shadow_shift")]
+    pub dusk_shadow_shift: [f32; 3],
+    #[serde(default = "default_night_highlight_shift")]
+    pub night_highlight_shift: [f32; 3],
+    #[serde(default = "default_night_shadow_shift")]
+    pub night_shadow_shift: [f32; 3],
     #[serde(default = "default_ramps")]
     pub ramps: Vec<MaterialRamp>,
 }
@@ -238,6 +246,22 @@ fn default_warm_highlight_shift() -> [f32; 3] {
 
 fn default_cool_shadow_shift() -> [f32; 3] {
     [0.84, 0.88, 1.08]
+}
+
+fn default_dusk_highlight_shift() -> [f32; 3] {
+    [1.16, 0.92, 0.78]
+}
+
+fn default_dusk_shadow_shift() -> [f32; 3] {
+    [0.76, 0.72, 1.06]
+}
+
+fn default_night_highlight_shift() -> [f32; 3] {
+    [0.86, 0.92, 1.12]
+}
+
+fn default_night_shadow_shift() -> [f32; 3] {
+    [0.58, 0.66, 1.14]
 }
 
 fn default_ramps() -> Vec<MaterialRamp> {
@@ -262,6 +286,10 @@ impl Default for PaletteConfig {
             quantize_space: QuantizeSpace::Oklab,
             warm_highlight_shift: default_warm_highlight_shift(),
             cool_shadow_shift: default_cool_shadow_shift(),
+            dusk_highlight_shift: default_dusk_highlight_shift(),
+            dusk_shadow_shift: default_dusk_shadow_shift(),
+            night_highlight_shift: default_night_highlight_shift(),
+            night_shadow_shift: default_night_shadow_shift(),
             ramps: default_ramps(),
         }
     }
@@ -308,6 +336,26 @@ impl PaletteConfig {
     }
 
     pub fn build_shading_lut(&self) -> Result<PaletteShadingLut, String> {
+        self.build_shading_lut_with_shifts(
+            self.warm_highlight_shift,
+            self.cool_shadow_shift,
+            1.0,
+        )
+    }
+
+    pub fn build_shading_lut_layers(&self) -> Result<[PaletteShadingLut; 3], String> {
+        let day = self.build_shading_lut_with_shifts(self.warm_highlight_shift, self.cool_shadow_shift, 1.0)?;
+        let dusk = self.build_shading_lut_with_shifts(self.dusk_highlight_shift, self.dusk_shadow_shift, 0.92)?;
+        let night = self.build_shading_lut_with_shifts(self.night_highlight_shift, self.night_shadow_shift, 0.72)?;
+        Ok([day, dusk, night])
+    }
+
+    fn build_shading_lut_with_shifts(
+        &self,
+        highlight_shift: [f32; 3],
+        shadow_shift: [f32; 3],
+        ambient_luma_scale: f32,
+    ) -> Result<PaletteShadingLut, String> {
         if self.ramps.is_empty() {
             return Err("palette.ramps must contain at least one MaterialRamp".to_string());
         }
@@ -343,17 +391,17 @@ impl PaletteConfig {
                 let shaded_lin = if ramp.material == MaterialType::Emissive {
                     let boost = 0.88 + blend_t * 0.32;
                     [
-                        base_lin[0] * boost * (0.96 + 0.04 * self.warm_highlight_shift[0]),
-                        base_lin[1] * boost * (0.96 + 0.04 * self.warm_highlight_shift[1]),
-                        base_lin[2] * boost * (0.96 + 0.04 * self.warm_highlight_shift[2]),
+                        base_lin[0] * boost * (0.96 + 0.04 * highlight_shift[0]),
+                        base_lin[1] * boost * (0.96 + 0.04 * highlight_shift[1]),
+                        base_lin[2] * boost * (0.96 + 0.04 * highlight_shift[2]),
                     ]
                 } else if blend_t < mid {
                     let shadow_u = ((mid - blend_t) / mid).clamp(0.0, 1.0);
-                    let luma_scale = 1.0 - shadow_u * 0.78;
+                    let luma_scale = (1.0 - shadow_u * 0.78) * ambient_luma_scale;
                     [
-                        base_lin[0] * luma_scale * lerp(1.0, self.cool_shadow_shift[0], shadow_u),
-                        base_lin[1] * luma_scale * lerp(1.0, self.cool_shadow_shift[1], shadow_u),
-                        base_lin[2] * luma_scale * lerp(1.0, self.cool_shadow_shift[2], shadow_u),
+                        base_lin[0] * luma_scale * lerp(1.0, shadow_shift[0], shadow_u),
+                        base_lin[1] * luma_scale * lerp(1.0, shadow_shift[1], shadow_u),
+                        base_lin[2] * luma_scale * lerp(1.0, shadow_shift[2], shadow_u),
                     ]
                 } else {
                     let hi_u = ((blend_t - mid) / (1.0 - mid)).clamp(0.0, 1.0);
@@ -362,11 +410,11 @@ impl PaletteConfig {
                         MaterialType::Glass => 1.42,
                         _ => 1.28,
                     };
-                    let luma_scale = lerp(1.0, peak, hi_u);
+                    let luma_scale = lerp(1.0, peak, hi_u) * ambient_luma_scale;
                     [
-                        base_lin[0] * luma_scale * lerp(1.0, self.warm_highlight_shift[0], hi_u),
-                        base_lin[1] * luma_scale * lerp(1.0, self.warm_highlight_shift[1], hi_u),
-                        base_lin[2] * luma_scale * lerp(1.0, self.warm_highlight_shift[2], hi_u),
+                        base_lin[0] * luma_scale * lerp(1.0, highlight_shift[0], hi_u),
+                        base_lin[1] * luma_scale * lerp(1.0, highlight_shift[1], hi_u),
+                        base_lin[2] * luma_scale * lerp(1.0, highlight_shift[2], hi_u),
                     ]
                 };
 
@@ -605,6 +653,10 @@ impl StyleDna {
                 quantize_space: QuantizeSpace::Oklab,
                 warm_highlight_shift: [1.08, 0.96, 1.04],
                 cool_shadow_shift: [0.76, 0.84, 1.14],
+                dusk_highlight_shift: default_dusk_highlight_shift(),
+                dusk_shadow_shift: default_dusk_shadow_shift(),
+                night_highlight_shift: default_night_highlight_shift(),
+                night_shadow_shift: default_night_shadow_shift(),
                 ramps: vec![
                     MaterialRamp::new(1, "asphalt_ink", "#181c28", MaterialType::Matte),
                     MaterialRamp::new(2, "wet_concrete", "#4b556b", MaterialType::Matte),
@@ -647,6 +699,10 @@ impl StyleDna {
                 quantize_space: QuantizeSpace::Oklab,
                 warm_highlight_shift: [1.10, 1.00, 0.88],
                 cool_shadow_shift: [0.80, 0.82, 1.06],
+                dusk_highlight_shift: default_dusk_highlight_shift(),
+                dusk_shadow_shift: default_dusk_shadow_shift(),
+                night_highlight_shift: default_night_highlight_shift(),
+                night_shadow_shift: default_night_shadow_shift(),
                 ramps: vec![
                     MaterialRamp::new(1, "obsidian_ink", "#1e1620", MaterialType::Matte),
                     MaterialRamp::new(2, "crypt_stone", "#635c6b", MaterialType::Matte),
@@ -732,6 +788,10 @@ impl StyleDna {
 
     pub fn build_shading_lut(&self) -> Result<PaletteShadingLut, String> {
         self.palette.build_shading_lut()
+    }
+
+    pub fn build_shading_lut_layers(&self) -> Result<[PaletteShadingLut; 3], String> {
+        self.palette.build_shading_lut_layers()
     }
 }
 
@@ -870,5 +930,21 @@ mod tests {
         broken.palette.ramps[0].id = 0;
         let errs = broken.validate().unwrap_err();
         assert!(errs.len() >= 2);
+    }
+
+    #[test]
+    fn shading_lut_3_layer_bake_distinct_dusk_cool_shift() {
+        let style = StyleDna::default();
+        let [day, dusk, night] = style.build_shading_lut_layers().unwrap();
+        assert_eq!(day.width, dusk.width);
+        assert_eq!(day.height, night.height);
+        let day_dark = day.sample_srgb(2, 0.05);
+        let dusk_dark = dusk.sample_srgb(2, 0.05);
+        let day_br = (day_dark[2] as f32) / (day_dark[0].max(1) as f32);
+        let dusk_br = (dusk_dark[2] as f32) / (dusk_dark[0].max(1) as f32);
+        assert!(
+            dusk_br > day_br,
+            "dusk shadow B/R ({dusk_br}) should exceed day ({day_br})"
+        );
     }
 }

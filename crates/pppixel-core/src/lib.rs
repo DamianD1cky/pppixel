@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 pub const FIXED_PHYSICS_DT: f32 = 1.0 / 60.0;
 
 pub mod audio_story;
+pub mod field;
 pub mod nav;
 pub mod particle;
 pub mod physics;
@@ -13,10 +14,15 @@ pub mod project;
 pub mod sprite;
 pub mod style;
 pub mod vox;
+pub mod water;
 
 pub use audio_story::{DialogueChoice, DialogueNode, SfxAsset, SfxWaveform};
+pub use field::{
+    collect_active_field_kernels, eval_field_kernel, eval_wind, sample_spatial_field,
+    FieldEmitter, FieldKernelKind, ResolvedFieldKernel, SpatialFieldConfig, MAX_FIELD_KERNELS,
+};
 pub use nav::find_path_25d;
-pub use particle::{ParticleEmitter, ParticleShape};
+pub use particle::{ParticleEmitter, ParticleShape, ParticleSimMode, MAX_GPU_PARTICLES};
 pub use physics::{
     has_line_of_sight, move_with_collision, raycast_world, resolve_all_entity_world_transforms,
     resolve_entity_overlaps, resolve_entity_world_transform, step_physics, CollisionContact,
@@ -38,6 +44,11 @@ pub use vox::{
     VoxAssetRegistry, VoxelCell, VoxelModel, DEFAULT_VRAM_BUDGET_BYTES, MAX_SCENE_TREE_DEPTH,
     MAX_VOX_DIM, MAX_VOX_NON_EMPTY,
 };
+pub use water::{
+    eval_water_height, push_ripple, step_water_and_buoyancy, BuoyancyBody, BuoyancyState,
+    GerstnerWave, ReactiveSurfaceConfig, RippleImpulse, MAX_ACTIVE_RIPPLES, MAX_BUOYANCY_BODIES,
+    MAX_BUOYANCY_TILT_DEG, MAX_GERSTNER_WAVES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +67,7 @@ pub enum DebugView {
     Normals,
     Depth,
     Albedo,
+    Wetness,
 }
 
 impl DebugView {
@@ -65,6 +77,7 @@ impl DebugView {
             DebugView::Normals => 1,
             DebugView::Depth => 2,
             DebugView::Albedo => 3,
+            DebugView::Wetness => 4,
         }
     }
 }
@@ -245,6 +258,9 @@ pub struct TileMap {
     pub tiles: Vec<u8>,
     /// Elevation step per tile (0..6)
     pub heights: Vec<u8>,
+    /// Per-tile surface wetness (`0..=255`), lazily allocated on write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wetness: Vec<u8>,
     #[serde(skip)]
     pub revision: u64,
 }
@@ -257,6 +273,7 @@ impl TileMap {
             height,
             tiles: vec![fill_tile; len],
             heights: vec![1; len],
+            wetness: Vec::new(),
             revision: 1,
         }
     }
@@ -290,6 +307,104 @@ impl TileMap {
             return (self.heights[idx] as f32) * 0.35;
         }
         0.35
+    }
+
+    pub fn wetness_at(&self, gx: i32, gy: i32) -> f32 {
+        let Some(idx) = self.index(gx, gy) else {
+            return 0.0;
+        };
+        if idx < self.wetness.len() {
+            (self.wetness[idx] as f32) / 255.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn set_wetness(&mut self, gx: i32, gy: i32, w: u8) {
+        let Some(idx) = self.index(gx, gy) else {
+            return;
+        };
+        let len = (self.width * self.height) as usize;
+        if self.wetness.len() != len {
+            self.wetness.resize(len, 0);
+        }
+        if self.wetness[idx] != w {
+            self.wetness[idx] = w;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Builds an `Rgba8Unorm` surface field (`width × height`):
+    /// `R = top_y / 8.0`, `G = wetness`, `B = BFS shore_dist / 8.0`, `A = tile_flags`.
+    pub fn build_surface_field_rgba8(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let len = w * h;
+        let mut dist = vec![u16::MAX; len];
+        let mut queue = VecDeque::with_capacity(len);
+        for gy in 0..h {
+            for gx in 0..w {
+                let idx = gy * w + gx;
+                let t = self.tiles.get(idx).copied().unwrap_or(0);
+                if t != 4 && t != 6 {
+                    dist[idx] = 0;
+                    queue.push_back((gx, gy));
+                }
+            }
+        }
+        while let Some((cx, cy)) = queue.pop_front() {
+            let cur_d = dist[cy * w + cx];
+            let next_d = cur_d.saturating_add(1);
+            let neighbors = [
+                (cx.wrapping_sub(1), cy),
+                (cx + 1, cy),
+                (cx, cy.wrapping_sub(1)),
+                (cx, cy + 1),
+            ];
+            for (nx, ny) in neighbors {
+                if nx < w && ny < h {
+                    let nidx = ny * w + nx;
+                    if dist[nidx] > next_d {
+                        dist[nidx] = next_d;
+                        queue.push_back((nx, ny));
+                    }
+                }
+            }
+        }
+        let mut out = vec![0u8; len * 4];
+        for (idx, &dist_val) in dist.iter().enumerate().take(len) {
+            let t = self.tiles.get(idx).copied().unwrap_or(0);
+            let top_y = if t == 0 {
+                0.0
+            } else if t == 4 || t == 6 {
+                0.16
+            } else {
+                (self.heights.get(idx).copied().unwrap_or(1) as f32) * 0.35
+            };
+            let r = ((top_y / 8.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = self.wetness.get(idx).copied().unwrap_or(0);
+            let d = dist_val.min(8) as f32;
+            let b = ((d / 8.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let mut flags = 0u8;
+            if t != 0 {
+                flags |= 0x01;
+            }
+            if t == 4 {
+                flags |= 0x02;
+            }
+            if t == 6 {
+                flags |= 0x04;
+            }
+            if t == 5 {
+                flags |= 0x08;
+            }
+            let off = idx * 4;
+            out[off] = r;
+            out[off + 1] = g;
+            out[off + 2] = b;
+            out[off + 3] = flags;
+        }
+        out
     }
 }
 
@@ -337,6 +452,22 @@ fn default_layer() -> u32 {
 fn default_mask() -> u32 {
     0xFFFF
 }
+#[inline]
+fn default_light_dir() -> [f32; 3] {
+    [0.0, -1.0, 0.0]
+}
+#[inline]
+fn default_cone_180() -> f32 {
+    180.0
+}
+#[inline]
+fn default_one() -> f32 {
+    1.0
+}
+#[inline]
+fn default_fog_color() -> [f32; 3] {
+    [0.14, 0.18, 0.28]
+}
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -357,6 +488,12 @@ pub struct Entity {
     pub sprite_id: Option<u32>,
     pub pos: [f32; 3],
     pub yaw_deg: f32,
+    #[serde(default)]
+    pub pitch_deg: f32,
+    #[serde(default)]
+    pub roll_deg: f32,
+    #[serde(default)]
+    pub sway_strength: f32,
     pub scale: f32,
     pub color: [f32; 3],
     pub emissive: f32,
@@ -397,13 +534,42 @@ pub struct Entity {
     pub is_trigger: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_emitter: Option<FieldEmitter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buoyancy: Option<BuoyancyBody>,
+    #[serde(skip)]
+    pub buoyancy_state: BuoyancyState,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct WorldTransform {
     pub pos: [f32; 3],
     pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
     pub scale: f32,
+}
+
+impl WorldTransform {
+    pub fn from_entity(ent: &Entity) -> Self {
+        Self {
+            pos: ent.pos,
+            yaw_deg: ent.yaw_deg,
+            pitch_deg: ent.pitch_deg,
+            roll_deg: ent.roll_deg,
+            scale: ent.scale,
+        }
+    }
+
+    pub fn quat(&self) -> Quat {
+        Quat::from_euler(
+            EulerRot::YXZ,
+            self.yaw_deg.to_radians(),
+            self.pitch_deg.to_radians(),
+            self.roll_deg.to_radians(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,6 +581,49 @@ pub struct PointLight {
     pub radius: f32,
     pub intensity: f32,
     pub flicker: f32,
+    #[serde(default = "default_light_dir")]
+    pub dir: [f32; 3],
+    #[serde(default = "default_cone_180")]
+    pub inner_cone_deg: f32,
+    #[serde(default = "default_cone_180")]
+    pub outer_cone_deg: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_entity_id: Option<u32>,
+    #[serde(default)]
+    pub local_offset: [f32; 3],
+    #[serde(default = "default_light_dir")]
+    pub local_dir: [f32; 3],
+    #[serde(default = "default_one")]
+    pub wet_specular_boost: f32,
+}
+
+impl PointLight {
+    pub fn new_omni(
+        id: u32,
+        name: impl Into<String>,
+        pos: [f32; 3],
+        color: [f32; 3],
+        radius: f32,
+        intensity: f32,
+        flicker: f32,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            pos,
+            color,
+            radius,
+            intensity,
+            flicker,
+            dir: default_light_dir(),
+            inner_cone_deg: 180.0,
+            outer_cone_deg: 180.0,
+            attach_entity_id: None,
+            local_offset: [0.0, 0.0, 0.0],
+            local_dir: default_light_dir(),
+            wet_specular_boost: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -429,6 +638,14 @@ pub struct RenderSettings {
     pub show_grid: bool,
     pub show_light_radii: bool,
     pub debug_view: DebugView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<f32>,
+    #[serde(default)]
+    pub fog_density: f32,
+    #[serde(default = "default_fog_color")]
+    pub fog_color: [f32; 3],
+    #[serde(default)]
+    pub global_wetness: f32,
 }
 
 impl Default for RenderSettings {
@@ -444,7 +661,19 @@ impl Default for RenderSettings {
             show_grid: true,
             show_light_radii: true,
             debug_view: DebugView::Lit,
+            time_of_day: None,
+            fog_density: 0.0,
+            fog_color: default_fog_color(),
+            global_wetness: 0.0,
         }
+    }
+}
+
+impl RenderSettings {
+    pub fn effective_time_of_day(&self) -> f32 {
+        self.time_of_day
+            .unwrap_or(self.night)
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -538,6 +767,45 @@ pub enum ScriptCommand {
         #[serde(default)]
         vox_asset: Option<String>,
     },
+    SetEntityRotation {
+        id: u32,
+        yaw_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+    },
+    SetSpatialField {
+        enabled: Option<bool>,
+        strength_scale: Option<f32>,
+        direction_xz: Option<[f32; 2]>,
+        wave_speed: Option<f32>,
+    },
+    SetTileWetness {
+        gx: i32,
+        gy: i32,
+        wetness: u8,
+    },
+    SetTimeOfDay {
+        time_of_day: Option<f32>,
+    },
+    SpawnWaterRipple {
+        x: f32,
+        z: f32,
+        amplitude: f32,
+        radius: f32,
+    },
+    SpawnParticleBurst {
+        emitter_id: u32,
+        count: u32,
+        pos: Option<[f32; 3]>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ParticleBurstRequest {
+    pub seq: u64,
+    pub emitter_id: u32,
+    pub count: u32,
+    pub pos: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -595,6 +863,18 @@ pub struct World {
     pub selected_light: Option<u32>,
     #[serde(default)]
     pub selected_emitter: Option<u32>,
+    #[serde(default)]
+    pub spatial_field: SpatialFieldConfig,
+    #[serde(default)]
+    pub water_surface: ReactiveSurfaceConfig,
+    #[serde(default)]
+    pub ripples: Vec<RippleImpulse>,
+    #[serde(skip)]
+    pub sim_epoch: u64,
+    #[serde(skip)]
+    pub burst_seq_counter: u64,
+    #[serde(skip)]
+    pub pending_particle_bursts: Vec<ParticleBurstRequest>,
     #[serde(skip)]
     pub vox_registry: VoxAssetRegistry,
     #[serde(skip)]
@@ -685,6 +965,9 @@ impl World {
             sprite_id: None,
             pos: [x, y, z],
             yaw_deg,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            sway_strength: 0.0,
             scale,
             color: prefab.default_color(),
             emissive: prefab.default_emissive(),
@@ -707,6 +990,9 @@ impl World {
             mask: 0xFFFF,
             is_trigger: false,
             parent_id: None,
+            field_emitter: None,
+            buoyancy: None,
+            buoyancy_state: BuoyancyState::default(),
         });
         id
     }
@@ -736,6 +1022,9 @@ impl World {
             sprite_id: None,
             pos: [x, y, z],
             yaw_deg,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            sway_strength: 0.0,
             scale,
             color: [1.0, 1.0, 1.0],
             emissive: 0.0,
@@ -758,6 +1047,9 @@ impl World {
             mask: 0xFFFF,
             is_trigger: false,
             parent_id: None,
+            field_emitter: None,
+            buoyancy: None,
+            buoyancy_state: BuoyancyState::default(),
         });
         id
     }
@@ -796,6 +1088,9 @@ impl World {
             sprite_id: Some(sprite_id),
             pos: [x, y, z],
             yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            sway_strength: 0.0,
             scale,
             color: [1.0, 1.0, 1.0],
             emissive: 0.0,
@@ -818,6 +1113,9 @@ impl World {
             mask: 0xFFFF,
             is_trigger: false,
             parent_id: None,
+            field_emitter: None,
+            buoyancy: None,
+            buoyancy_state: BuoyancyState::default(),
         });
         id
     }
@@ -846,15 +1144,9 @@ impl World {
         flicker: f32,
     ) -> u32 {
         let id = self.alloc_id();
-        self.lights.push(PointLight {
-            id,
-            name: name.into(),
-            pos,
-            color,
-            radius,
-            intensity,
-            flicker,
-        });
+        self.lights.push(PointLight::new_omni(
+            id, name, pos, color, radius, intensity, flicker,
+        ));
         id
     }
 
@@ -900,6 +1192,12 @@ impl World {
             selected_entity: None,
             selected_light: None,
             selected_emitter: None,
+            spatial_field: SpatialFieldConfig::default(),
+            water_surface: ReactiveSurfaceConfig::default(),
+            ripples: Vec::new(),
+            sim_epoch: 0,
+            burst_seq_counter: 0,
+            pending_particle_bursts: Vec::new(),
             vox_registry: VoxAssetRegistry::new(),
             ui_commands: Vec::new(),
             physics_accumulator: 0.0,
@@ -1290,8 +1588,34 @@ impl World {
         serde_json::to_string_pretty(&clean)
     }
 
+    pub fn sync_attached_lights(&mut self) {
+        let has_attached = self.lights.iter().any(|l| l.attach_entity_id.is_some());
+        if !has_attached {
+            return;
+        }
+        let xforms = self.resolve_all_world_transforms();
+        for light in &mut self.lights {
+            let Some(eid) = light.attach_entity_id else {
+                continue;
+            };
+            let Some(wt) = xforms.get(&eid) else {
+                continue;
+            };
+            let q = wt.quat();
+            light.pos = (Vec3::from_array(wt.pos)
+                + q * (Vec3::from_array(light.local_offset) * wt.scale))
+                .to_array();
+            let dir = (q * Vec3::from_array(light.local_dir)).normalize_or_zero();
+            if dir.length_squared() > 1e-4 {
+                light.dir = dir.to_array();
+            }
+        }
+    }
+
     pub fn step_fixed(&mut self, fixed_dt: f32) {
         self.collisions = step_physics(&self.tilemap, &self.physics, &mut self.entities, fixed_dt);
+        step_water_and_buoyancy(self, fixed_dt);
+        self.sync_attached_lights();
     }
 
     pub fn step(&mut self, dt: f32) {
@@ -1315,6 +1639,8 @@ impl World {
             self.physics_accumulator = (self.physics_accumulator - FIXED_PHYSICS_DT).max(0.0);
             let tick_contacts =
                 step_physics(&self.tilemap, &self.physics, &mut self.entities, FIXED_PHYSICS_DT);
+            step_water_and_buoyancy(self, FIXED_PHYSICS_DT);
+            self.sync_attached_lights();
             all_contacts.extend(tick_contacts);
             stepped = true;
         }
@@ -1361,22 +1687,20 @@ impl World {
             ent.parent_id = parent_id;
             if let Some(pw) = new_parent_world {
                 let inv_s = 1.0 / pw.scale.max(0.05);
-                let dx = cur_world.pos[0] - pw.pos[0];
-                let dy = cur_world.pos[1] - pw.pos[1];
-                let dz = cur_world.pos[2] - pw.pos[2];
-                let rad = (-pw.yaw_deg).to_radians();
-                let c = rad.cos();
-                let s = rad.sin();
-                ent.pos = [
-                    (dx * c + dz * s) * inv_s,
-                    dy * inv_s,
-                    (-dx * s + dz * c) * inv_s,
-                ];
-                ent.yaw_deg = cur_world.yaw_deg - pw.yaw_deg;
+                let pw_inv_q = pw.quat().inverse();
+                let delta = Vec3::from_array(cur_world.pos) - Vec3::from_array(pw.pos);
+                ent.pos = (pw_inv_q * delta * inv_s).to_array();
+                let local_q = (pw_inv_q * cur_world.quat()).normalize();
+                let (ly, lp, lr) = local_q.to_euler(EulerRot::YXZ);
+                ent.yaw_deg = ly.to_degrees();
+                ent.pitch_deg = lp.to_degrees();
+                ent.roll_deg = lr.to_degrees();
                 ent.scale = (cur_world.scale * inv_s).clamp(0.1, 10.0);
             } else {
                 ent.pos = cur_world.pos;
                 ent.yaw_deg = cur_world.yaw_deg;
+                ent.pitch_deg = cur_world.pitch_deg;
+                ent.roll_deg = cur_world.roll_deg;
                 ent.scale = cur_world.scale;
             }
             return true;
@@ -1488,7 +1812,11 @@ impl World {
                             em.pos = *p;
                         }
                         if let Some(c) = count {
-                            em.count = (*c).clamp(1, 200);
+                            if em.sim_mode == ParticleSimMode::GpuStateful {
+                                em.max_particles = (*c).clamp(1, MAX_GPU_PARTICLES as u32);
+                            } else {
+                                em.count = (*c).clamp(1, 200);
+                            }
                         }
                     }
                 }
@@ -1586,6 +1914,78 @@ impl World {
                         ent.vox_asset = vox_asset.clone();
                     }
                 }
+                ScriptCommand::SetEntityRotation {
+                    id,
+                    yaw_deg,
+                    pitch_deg,
+                    roll_deg,
+                } => {
+                    if let Some(&idx) = idx_map.get(id) {
+                        let ent = &mut self.entities[idx];
+                        ent.yaw_deg = *yaw_deg;
+                        ent.pitch_deg = *pitch_deg;
+                        ent.roll_deg = *roll_deg;
+                    }
+                }
+                ScriptCommand::SetSpatialField {
+                    enabled,
+                    strength_scale,
+                    direction_xz,
+                    wave_speed,
+                } => {
+                    if let Some(en) = enabled {
+                        self.spatial_field.enabled = *en;
+                    }
+                    if let Some(s) = strength_scale {
+                        self.spatial_field.strength_scale = s.clamp(0.0, 20.0);
+                    }
+                    if let Some(d) = direction_xz {
+                        self.spatial_field.direction_xz = *d;
+                    }
+                    if let Some(ws) = wave_speed {
+                        self.spatial_field.wave_speed = ws.clamp(0.25, 60.0);
+                    }
+                }
+                ScriptCommand::SetTileWetness { gx, gy, wetness } => {
+                    self.tilemap.set_wetness(*gx, *gy, *wetness);
+                }
+                ScriptCommand::SetTimeOfDay { time_of_day } => {
+                    self.settings.time_of_day = time_of_day.map(|v| v.clamp(0.0, 1.0));
+                }
+                ScriptCommand::SpawnWaterRipple {
+                    x,
+                    z,
+                    amplitude,
+                    radius,
+                } => {
+                    push_ripple(
+                        &mut self.ripples,
+                        RippleImpulse {
+                            pos_xz: [*x, *z],
+                            age: 0.0,
+                            amplitude: *amplitude,
+                            radius: *radius,
+                            speed: 1.8,
+                            decay: 1.1,
+                        },
+                    );
+                }
+                ScriptCommand::SpawnParticleBurst {
+                    emitter_id,
+                    count,
+                    pos,
+                } => {
+                    self.burst_seq_counter = self.burst_seq_counter.wrapping_add(1);
+                    if self.pending_particle_bursts.len() >= 32 {
+                        self.pending_particle_bursts.remove(0);
+                    }
+                    self.pending_particle_bursts.push(ParticleBurstRequest {
+                        seq: self.burst_seq_counter,
+                        emitter_id: *emitter_id,
+                        count: (*count).clamp(1, MAX_GPU_PARTICLES as u32),
+                        pos: *pos,
+                    });
+                }
             }
         }
         if any_moved && self.physics.enabled {
@@ -1598,11 +1998,10 @@ impl World {
         let mut best_ent: Option<(u32, f32)> = None;
         let world_xforms = self.resolve_all_world_transforms();
         for ent in &self.entities {
-            let wt = world_xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-                pos: ent.pos,
-                yaw_deg: ent.yaw_deg,
-                scale: ent.scale,
-            });
+            let wt = world_xforms
+                .get(&ent.id)
+                .copied()
+                .unwrap_or_else(|| WorldTransform::from_entity(ent));
             let d = Vec2::new(wt.pos[0], wt.pos[2]).distance(p);
             if d < 1.35 * wt.scale && best_ent.map_or(true, |(_, bd)| d < bd) {
                 best_ent = Some((ent.id, d));
@@ -1652,11 +2051,10 @@ impl World {
         let world_xforms = self.resolve_all_world_transforms();
         let mut best_ent: Option<(u32, f32)> = None;
         for ent in &self.entities {
-            let wt = world_xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-                pos: ent.pos,
-                yaw_deg: ent.yaw_deg,
-                scale: ent.scale,
-            });
+            let wt = world_xforms
+                .get(&ent.id)
+                .copied()
+                .unwrap_or_else(|| WorldTransform::from_entity(ent));
             let d = Vec2::new(wt.pos[0], wt.pos[2]).distance(p);
             if d < 1.2 * wt.scale.max(0.5) && best_ent.map_or(true, |(_, bd)| d < bd) {
                 best_ent = Some((ent.id, d));
@@ -2119,5 +2517,76 @@ mod tests {
         let json = serde_json::to_string(&cmds).unwrap();
         let back: Vec<UiRenderCommand> = serde_json::from_str(&json).unwrap();
         assert_eq!(back.len(), 2);
+    }
+
+    #[test]
+    fn entity_3d_euler_parent_child_and_v3_backward_compat() {
+        let mut world = World::template_arpg();
+        world.entities.clear();
+        let p_id = world.add_entity("Parent", VoxelPrefab::Crate, 4.0, 6.0, 30.0, 1.5, "parent");
+        let c_id = world.add_entity("Child", VoxelPrefab::Crate, 6.0, 8.0, 15.0, 0.8, "child");
+        if let Some(p) = world.entities.iter_mut().find(|e| e.id == p_id) {
+            p.pitch_deg = 20.0;
+            p.roll_deg = -12.0;
+        }
+        if let Some(c) = world.entities.iter_mut().find(|e| e.id == c_id) {
+            c.pitch_deg = -8.0;
+            c.roll_deg = 14.0;
+        }
+        let before = world.resolve_world_transform(c_id).unwrap();
+        assert!(world.set_entity_parent(c_id, Some(p_id)));
+        let after = world.resolve_world_transform(c_id).unwrap();
+        for i in 0..3 {
+            assert!((before.pos[i] - after.pos[i]).abs() < 1e-4);
+        }
+        assert!((before.quat().dot(after.quat()).abs() - 1.0).abs() < 1e-4);
+
+        // Backward-compat: strip all V4 fields from serialized JSON and deserialize cleanly
+        let mut val: serde_json::Value =
+            serde_json::from_str(&world.to_persistent_json().unwrap()).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("spatial_field");
+            obj.remove("water_surface");
+            obj.remove("ripples");
+            if let Some(ents) = obj.get_mut("entities").and_then(|v| v.as_array_mut()) {
+                for e in ents {
+                    if let Some(eo) = e.as_object_mut() {
+                        eo.remove("pitch_deg");
+                        eo.remove("roll_deg");
+                        eo.remove("sway_strength");
+                        eo.remove("field_emitter");
+                        eo.remove("buoyancy");
+                    }
+                }
+            }
+        }
+        let restored: World = serde_json::from_value(val).unwrap();
+        assert_eq!(restored.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(!restored.spatial_field.enabled);
+        assert!(!restored.water_surface.enabled);
+    }
+
+    #[test]
+    fn tilemap_wetness_bounds_and_shore_dist_bfs() {
+        let mut tm = TileMap::new(10, 10, 4);
+        for gy in 0..10 {
+            tm.set(0, gy, 1, 1);
+        }
+        let rev0 = tm.revision;
+        tm.set_wetness(-1, 0, 200);
+        tm.set_wetness(99, 0, 200);
+        assert_eq!(tm.revision, rev0);
+        tm.set_wetness(0, 5, 255);
+        assert_eq!(tm.revision, rev0 + 1);
+        assert!((tm.wetness_at(0, 5) - 1.0).abs() < 1e-5);
+
+        let rgba = tm.build_surface_field_rgba8();
+        assert_eq!(rgba.len(), 10 * 10 * 4);
+        let b_at = |gx: usize, gy: usize| rgba[(gy * 10 + gx) * 4 + 2];
+        assert_eq!(b_at(0, 5), 0);
+        assert!(b_at(1, 5) > 0);
+        assert!(b_at(2, 5) > b_at(1, 5));
+        assert!(b_at(4, 5) > b_at(2, 5));
+        assert_eq!(rgba[(5 * 10) * 4 + 1], 255);
     }
 }

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use glam::{Vec3, Vec4};
 use pppixel_core::{
-    PointLight, ProjectManifest, StyleDna, VoxelModel, VoxelPrefab, World, FIXED_PHYSICS_DT,
+    PointLight, ProjectManifest, ProjectSceneEntry, StyleDna, VoxelModel, VoxelPrefab, World,
+    FIXED_PHYSICS_DT,
 };
 use pppixel_gfx::{HotReloadShaderKind, PixelRenderer};
 use pppixel_player::load_world_from_source;
@@ -73,6 +74,11 @@ pub struct StudioSession {
     pub reload_log: Vec<ReloadRecord>,
     pub last_status: String,
     pub startup_ms: f64,
+    pub is_template_session: bool,
+    pub last_reload_at: Option<Instant>,
+    pub highlighted_entities: Vec<(u32, Instant)>,
+    undo_stack: Vec<(String, World)>,
+    redo_stack: Vec<(String, World)>,
     self_write_suppress_until: Option<Instant>,
 }
 
@@ -84,6 +90,10 @@ pub fn classify_wgsl_shader_kind(path: &Path) -> HotReloadShaderKind {
         .to_ascii_lowercase();
     if name.contains("voxel_gi") {
         HotReloadShaderKind::VoxelGi
+    } else if name.contains("particles_sim") {
+        HotReloadShaderKind::ParticlesSim
+    } else if name.contains("particles_render") {
+        HotReloadShaderKind::ParticlesRender
     } else if name.contains("pixel_resolve") || name.contains("resolve") {
         HotReloadShaderKind::PixelResolve
     } else if name.contains("pixel_ui") || name.contains("ui") {
@@ -260,6 +270,11 @@ impl StudioSession {
             reload_log: Vec::new(),
             last_status: format!("Loaded in {startup_ms:.1} ms"),
             startup_ms,
+            is_template_session: false,
+            last_reload_at: None,
+            highlighted_entities: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             self_write_suppress_until: None,
         })
     }
@@ -294,8 +309,207 @@ impl StudioSession {
             reload_log: Vec::new(),
             last_status: format!("Template '{template}' ready in {startup_ms:.1} ms"),
             startup_ms,
+            is_template_session: true,
+            last_reload_at: None,
+            highlighted_entities: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             self_write_suppress_until: None,
         }
+    }
+
+    /// Creates a complete PPPixel v3 project directory on disk and opens it immediately.
+    pub fn create_project_on_disk(
+        dir: &Path,
+        name: &str,
+        template: &str,
+        style_preset: &str,
+    ) -> Result<Self, String> {
+        let clean_name = if name.trim().is_empty() {
+            "my_pppixel_game"
+        } else {
+            name.trim()
+        };
+        fs::create_dir_all(dir.join("scenes"))
+            .map_err(|e| format!("Failed to create scenes dir: {e}"))?;
+        fs::create_dir_all(dir.join("assets/vox"))
+            .map_err(|e| format!("Failed to create assets/vox dir: {e}"))?;
+        fs::create_dir_all(dir.join("scripts"))
+            .map_err(|e| format!("Failed to create scripts dir: {e}"))?;
+        fs::create_dir_all(dir.join("shaders"))
+            .map_err(|e| format!("Failed to create shaders dir: {e}"))?;
+
+        let style = match style_preset {
+            "neon-noir" => StyleDna::preset_neon_noir(),
+            "dungeon-ember" => StyleDna::preset_dungeon_ember(),
+            "coastal-clockwork" => StyleDna::preset_coastal_clockwork(),
+            _ => StyleDna::default(),
+        };
+        let style_bytes = serde_json::to_vec_pretty(&style)
+            .map_err(|e| format!("Failed to serialize style.dna.json: {e}"))?;
+        atomic_write_bytes(&dir.join("style.dna.json"), &style_bytes)?;
+
+        let mut world = World::from_template(template);
+        world.style = style;
+        let scene_json = world
+            .to_persistent_json()
+            .map_err(|e| format!("Failed to serialize initial scene: {e}"))?;
+        atomic_write_bytes(&dir.join("scenes/main.scene.json"), scene_json.as_bytes())?;
+
+        atomic_write_bytes(
+            &dir.join("scripts/main.luau"),
+            DEFAULT_PLAYABLE_SCRIPT.as_bytes(),
+        )?;
+
+        let mut manifest = ProjectManifest::new(clean_name, "main");
+        manifest.scenes = vec![ProjectSceneEntry {
+            name: "main".to_string(),
+            scene_file: "scenes/main.scene.json".to_string(),
+            script_file: "scripts/main.luau".to_string(),
+        }];
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| format!("Failed to serialize project.pppixel.json: {e}"))?;
+        atomic_write_bytes(&dir.join("project.pppixel.json"), &manifest_bytes)?;
+
+        Self::open(dir, None)
+    }
+
+    pub fn push_undo(&mut self, label: impl Into<String>) {
+        if self.play_state != PlayState::Editing {
+            return;
+        }
+        self.push_undo_world(label, self.world.clone());
+    }
+
+    pub fn push_undo_world(&mut self, label: impl Into<String>, snapshot: World) {
+        self.undo_stack.push((label.into(), snapshot));
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.play_state == PlayState::Editing && !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.play_state == PlayState::Editing && !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_stack.last().map(|(label, _)| label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_stack.last().map(|(label, _)| label.as_str())
+    }
+
+    pub fn undo(&mut self) -> Option<String> {
+        if self.play_state != PlayState::Editing {
+            return None;
+        }
+        let (label, prev) = self.undo_stack.pop()?;
+        let current = std::mem::replace(&mut self.world, prev);
+        self.redo_stack.push((label.clone(), current));
+        self.dirty = true;
+        self.last_status = format!("Undid: {label}");
+        Some(label)
+    }
+
+    pub fn redo(&mut self) -> Option<String> {
+        if self.play_state != PlayState::Editing {
+            return None;
+        }
+        let (label, next) = self.redo_stack.pop()?;
+        let current = std::mem::replace(&mut self.world, next);
+        self.undo_stack.push((label.clone(), current));
+        self.dirty = true;
+        self.last_status = format!("Redid: {label}");
+        Some(label)
+    }
+
+    pub fn selected_world_pos(&self) -> Option<[f32; 3]> {
+        if let Some(eid) = self.world.selected_entity {
+            return self
+                .world
+                .entities
+                .iter()
+                .find(|e| e.id == eid)
+                .map(|e| e.pos);
+        }
+        if let Some(lid) = self.world.selected_light {
+            return self
+                .world
+                .lights
+                .iter()
+                .find(|l| l.id == lid)
+                .map(|l| l.pos);
+        }
+        None
+    }
+
+    pub fn highlight_entity(&mut self, entity_id: u32) {
+        let now = Instant::now();
+        self.highlighted_entities.retain(|(id, _)| *id != entity_id);
+        self.highlighted_entities.push((entity_id, now));
+    }
+
+    pub fn prune_expired_highlights(&mut self) {
+        let now = Instant::now();
+        self.highlighted_entities
+            .retain(|(_, ts)| now.duration_since(*ts).as_secs_f32() < 2.4);
+    }
+
+    pub fn duplicate_selected(&mut self) -> Option<u32> {
+        if let Some(eid) = self.world.selected_entity {
+            let src = self.world.entities.iter().find(|e| e.id == eid)?.clone();
+            self.push_undo(format!("Duplicate {}", src.name));
+            let new_id = self
+                .world
+                .entities
+                .iter()
+                .map(|e| e.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let mut dup = src;
+            dup.id = new_id;
+            dup.name = format!("{} Copy", dup.name);
+            dup.pos[0] += 1.0;
+            dup.pos[2] += 1.0;
+            self.world.entities.push(dup);
+            self.world.selected_entity = Some(new_id);
+            self.world.selected_light = None;
+            self.highlight_entity(new_id);
+            self.dirty = true;
+            self.last_status = format!("Duplicated entity -> #{new_id}");
+            return Some(new_id);
+        }
+        if let Some(lid) = self.world.selected_light {
+            let src = self.world.lights.iter().find(|l| l.id == lid)?.clone();
+            self.push_undo(format!("Duplicate {}", src.name));
+            let new_id = self
+                .world
+                .lights
+                .iter()
+                .map(|l| l.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let mut dup = src;
+            dup.id = new_id;
+            dup.name = format!("{} Copy", dup.name);
+            dup.pos[0] += 1.0;
+            dup.pos[2] += 1.0;
+            self.world.lights.push(dup);
+            self.world.selected_light = Some(new_id);
+            self.world.selected_entity = None;
+            self.dirty = true;
+            self.last_status = format!("Duplicated light -> L#{new_id}");
+            return Some(new_id);
+        }
+        None
     }
 
     pub fn enter_play_mode(&mut self) -> Result<(), String> {
@@ -303,6 +517,7 @@ impl StudioSession {
             return Ok(());
         }
         self.play_snapshot = Some(self.world.clone());
+        self.world.sim_epoch = self.world.sim_epoch.wrapping_add(1);
         self.sim_accumulator = 0.0;
         let rt = LuauRuntime::from_source(&self.script_source, ScriptConfig::default())
             .map_err(|e| format!("Luau play init error: {e}"))?;
@@ -327,9 +542,11 @@ impl StudioSession {
     }
 
     pub fn stop_play_mode(&mut self) {
+        let next_epoch = self.world.sim_epoch.wrapping_add(1);
         if let Some(snapshot) = self.play_snapshot.take() {
             self.world = snapshot;
         }
+        self.world.sim_epoch = next_epoch;
         self.sim_accumulator = 0.0;
         self.play_state = PlayState::Editing;
         self.last_status = "Stopped play mode — world restored from snapshot".to_string();
@@ -508,6 +725,21 @@ impl StudioSession {
             message: message.clone(),
         };
         self.last_status = format!("[{:.1}ms] {} — {}", elapsed_ms, rel_path, message);
+        if ok {
+            self.last_reload_at = Some(Instant::now());
+            if ev.kind == HotReloadKind::Vox {
+                let matched_ids: Vec<u32> = self
+                    .world
+                    .entities
+                    .iter()
+                    .filter(|e| e.vox_asset.as_deref() == Some(rel_path.as_str()))
+                    .map(|e| e.id)
+                    .collect();
+                for id in matched_ids {
+                    self.highlight_entity(id);
+                }
+            }
+        }
         self.reload_log.push(rec.clone());
         if self.reload_log.len() > 64 {
             self.reload_log.remove(0);
@@ -552,6 +784,7 @@ impl StudioSession {
     }
 
     pub fn apply_style_preset(&mut self, preset: &str) {
+        self.push_undo(format!("Style '{preset}'"));
         let style = match preset {
             "neon-noir" => StyleDna::preset_neon_noir(),
             "dungeon-ember" => StyleDna::preset_dungeon_ember(),
@@ -576,16 +809,19 @@ impl StudioSession {
             let model = VoxelModel::from_vox_bytes(1, stem, &bytes)?;
             self.world.vox_registry.register_model(rel_vox.to_string(), model);
         }
+        self.push_undo(format!("Spawn {rel_vox}"));
         let [tx, tz] = self.world.camera.target;
         let id = self.world.add_vox_asset_entity(rel_vox, tx, tz, 0.0, 1.0);
         self.world.selected_entity = Some(id);
         self.world.selected_light = None;
+        self.highlight_entity(id);
         self.dirty = true;
         self.last_status = format!("Spawned VOX entity #{id} ({rel_vox})");
         Ok(id)
     }
 
     pub fn spawn_prefab_entity(&mut self, prefab: VoxelPrefab) -> u32 {
+        self.push_undo(format!("Spawn {prefab:?}"));
         let [tx, tz] = self.world.camera.target;
         let label = format!("{prefab:?}");
         let id = self
@@ -593,12 +829,14 @@ impl StudioSession {
             .add_entity(label, prefab, tx, tz, 0.0, 1.0, "prop");
         self.world.selected_entity = Some(id);
         self.world.selected_light = None;
+        self.highlight_entity(id);
         self.dirty = true;
         self.last_status = format!("Spawned {:?} entity #{id}", prefab);
         id
     }
 
     pub fn spawn_point_light(&mut self) -> u32 {
+        self.push_undo("Add PointLight");
         let [tx, tz] = self.world.camera.target;
         let y = self.world.tilemap.get_height_world(tx, tz) + 1.4;
         let id = self
@@ -609,15 +847,15 @@ impl StudioSession {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        self.world.lights.push(PointLight {
+        self.world.lights.push(PointLight::new_omni(
             id,
-            name: format!("Light #{id}"),
-            pos: [tx, y, tz],
-            color: [1.0, 0.85, 0.55],
-            radius: 5.5,
-            intensity: 1.5,
-            flicker: 0.05,
-        });
+            format!("Light #{id}"),
+            [tx, y, tz],
+            [1.0, 0.85, 0.55],
+            5.5,
+            1.5,
+            0.05,
+        ));
         self.world.selected_light = Some(id);
         self.world.selected_entity = None;
         self.dirty = true;
@@ -626,11 +864,15 @@ impl StudioSession {
     }
 
     pub fn delete_selected(&mut self) {
-        if let Some(eid) = self.world.selected_entity.take() {
+        if let Some(eid) = self.world.selected_entity {
+            self.push_undo(format!("Delete entity #{eid}"));
+            self.world.selected_entity = None;
             self.world.entities.retain(|e| e.id != eid);
             self.dirty = true;
             self.last_status = format!("Deleted entity #{eid}");
-        } else if let Some(lid) = self.world.selected_light.take() {
+        } else if let Some(lid) = self.world.selected_light {
+            self.push_undo(format!("Delete light #{lid}"));
+            self.world.selected_light = None;
             self.world.lights.retain(|l| l.id != lid);
             self.dirty = true;
             self.last_status = format!("Deleted light #{lid}");
@@ -715,5 +957,38 @@ impl StudioSession {
         }
         self.dirty = true;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_wgsl_shader_kind_routes_v4_particle_shaders() {
+        assert_eq!(
+            classify_wgsl_shader_kind(Path::new("crates/pppixel-gfx/src/particles_sim.wgsl")),
+            HotReloadShaderKind::ParticlesSim
+        );
+        assert_eq!(
+            classify_wgsl_shader_kind(Path::new("crates/pppixel-gfx/src/particles_render.wgsl")),
+            HotReloadShaderKind::ParticlesRender
+        );
+        assert_eq!(
+            classify_wgsl_shader_kind(Path::new("crates/pppixel-gfx/src/voxel_gi.wgsl")),
+            HotReloadShaderKind::VoxelGi
+        );
+        assert_eq!(
+            classify_wgsl_shader_kind(Path::new("crates/pppixel-gfx/src/pixel_resolve.wgsl")),
+            HotReloadShaderKind::PixelResolve
+        );
+        assert_eq!(
+            classify_wgsl_shader_kind(Path::new("crates/pppixel-gfx/src/pixel_ui.wgsl")),
+            HotReloadShaderKind::PixelUi
+        );
+        assert_eq!(
+            classify_wgsl_shader_kind(Path::new("crates/pppixel-gfx/src/shaders.wgsl")),
+            HotReloadShaderKind::SceneAndPresent
+        );
     }
 }

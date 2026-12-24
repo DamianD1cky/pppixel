@@ -180,7 +180,9 @@ impl NativePlayerApp {
             Ok(loaded) => {
                 self.title = loaded.title;
                 self.scene_name = loaded.scene_name;
+                let next_epoch = self.world.sim_epoch.wrapping_add(1);
                 self.world = loaded.world;
+                self.world.sim_epoch = next_epoch;
                 let src = loaded
                     .script_source
                     .as_deref()
@@ -335,7 +337,8 @@ impl ApplicationHandler for NativePlayerApp {
                                                 DebugView::Lit => DebugView::Normals,
                                                 DebugView::Normals => DebugView::Depth,
                                                 DebugView::Depth => DebugView::Albedo,
-                                                DebugView::Albedo => DebugView::Lit,
+                                                DebugView::Albedo => DebugView::Wetness,
+                                                DebugView::Wetness => DebugView::Lit,
                                             };
                                     }
                                     KeyCode::KeyR => self.reload_scene(),

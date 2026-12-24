@@ -513,6 +513,26 @@ pub fn compute_world_state_hash(world: &World) -> String {
     buf.extend_from_slice(&world.camera.target[0].to_bits().to_le_bytes());
     buf.extend_from_slice(&world.camera.target[1].to_bits().to_le_bytes());
     buf.extend_from_slice(&world.settings.night.to_bits().to_le_bytes());
+    match world.settings.time_of_day {
+        Some(tod) => {
+            buf.push(1);
+            buf.extend_from_slice(&tod.to_bits().to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&world.settings.global_wetness.to_bits().to_le_bytes());
+    buf.push(u8::from(world.spatial_field.enabled));
+    for v in world.spatial_field.origin_xz {
+        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+    for v in world.spatial_field.direction_xz {
+        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+    buf.extend_from_slice(&world.spatial_field.base_strength.to_bits().to_le_bytes());
+    buf.extend_from_slice(&world.spatial_field.strength_scale.to_bits().to_le_bytes());
+    buf.extend_from_slice(&world.spatial_field.wave_speed.to_bits().to_le_bytes());
+    buf.extend_from_slice(&world.spatial_field.gust_amp.to_bits().to_le_bytes());
+    buf.extend_from_slice(&world.spatial_field.gust_freq.to_bits().to_le_bytes());
 
     let mut ent_indices: Vec<usize> = (0..world.entities.len()).collect();
     ent_indices.sort_unstable_by_key(|&i| world.entities[i].id);
@@ -525,6 +545,8 @@ pub fn compute_world_state_hash(world: &World) -> String {
             buf.extend_from_slice(&v.to_bits().to_le_bytes());
         }
         buf.extend_from_slice(&e.yaw_deg.to_bits().to_le_bytes());
+        buf.extend_from_slice(&e.pitch_deg.to_bits().to_le_bytes());
+        buf.extend_from_slice(&e.roll_deg.to_bits().to_le_bytes());
         buf.extend_from_slice(&e.scale.to_bits().to_le_bytes());
         for c in e.color {
             buf.extend_from_slice(&c.to_bits().to_le_bytes());
@@ -532,6 +554,9 @@ pub fn compute_world_state_hash(world: &World) -> String {
         for v in e.vel {
             buf.extend_from_slice(&v.to_bits().to_le_bytes());
         }
+        buf.extend_from_slice(&e.buoyancy_state.vy.to_bits().to_le_bytes());
+        buf.extend_from_slice(&e.buoyancy_state.vpitch.to_bits().to_le_bytes());
+        buf.extend_from_slice(&e.buoyancy_state.vroll.to_bits().to_le_bytes());
     }
 
     let mut light_indices: Vec<usize> = (0..world.lights.len()).collect();
@@ -543,8 +568,25 @@ pub fn compute_world_state_hash(world: &World) -> String {
         for v in l.pos {
             buf.extend_from_slice(&v.to_bits().to_le_bytes());
         }
+        for v in l.dir {
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        buf.extend_from_slice(&l.inner_cone_deg.to_bits().to_le_bytes());
+        buf.extend_from_slice(&l.outer_cone_deg.to_bits().to_le_bytes());
         buf.extend_from_slice(&l.radius.to_bits().to_le_bytes());
         buf.extend_from_slice(&l.intensity.to_bits().to_le_bytes());
+    }
+
+    buf.extend_from_slice(&(world.ripples.len() as u32).to_le_bytes());
+    for r in &world.ripples {
+        for v in r.pos_xz {
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        buf.extend_from_slice(&r.age.to_bits().to_le_bytes());
+        buf.extend_from_slice(&r.amplitude.to_bits().to_le_bytes());
+        buf.extend_from_slice(&r.radius.to_bits().to_le_bytes());
+        buf.extend_from_slice(&r.speed.to_bits().to_le_bytes());
+        buf.extend_from_slice(&r.decay.to_bits().to_le_bytes());
     }
 
     let mut col_pairs: Vec<(u32, u32, bool)> = world
@@ -772,6 +814,8 @@ fn build_world_snapshot_table(lua: &Lua, world: &World) -> mlua::Result<Table> {
     let wt = lua.create_table()?;
     wt.set("entity_count", world.entities.len())?;
     wt.set("night", world.settings.night)?;
+    wt.set("time_of_day", world.settings.effective_time_of_day())?;
+    wt.set("global_wetness", world.settings.global_wetness)?;
     if let Some(fid) = world.camera_focus_entity {
         wt.set("focus_id", fid)?;
     } else {
@@ -794,6 +838,8 @@ fn build_world_snapshot_table(lua: &Lua, world: &World) -> mlua::Result<Table> {
         et.set("y", e.pos[1])?;
         et.set("z", e.pos[2])?;
         et.set("yaw_deg", e.yaw_deg)?;
+        et.set("pitch_deg", e.pitch_deg)?;
+        et.set("roll_deg", e.roll_deg)?;
         et.set("scale", e.scale)?;
         et.set("active", e.active)?;
         et.set("vx", e.vel[0])?;
@@ -878,6 +924,22 @@ fn build_world_snapshot_table(lua: &Lua, world: &World) -> mlua::Result<Table> {
         })?,
     )?;
 
+    let spatial_cfg = world.spatial_field.clone();
+    let active_kernels = pppixel_core::field::collect_active_field_kernels(world);
+    let field_time = world.time;
+    wt.set(
+        "sample_field",
+        lua.create_function(move |_lua, (x, y, z): (f32, f32, f32)| {
+            let force = pppixel_core::field::sample_spatial_field(
+                &spatial_cfg,
+                &active_kernels,
+                [x, y, z],
+                field_time,
+            );
+            Ok((force[0], force[1], force[2]))
+        })?,
+    )?;
+
     Ok(wt)
 }
 
@@ -918,6 +980,127 @@ fn build_cmd_table(lua: &Lua, buffers: Arc<Mutex<CallBuffers>>) -> mlua::Result<
                 push_cmd!(b, ScriptCommand::SetEntityYaw { id, yaw_deg });
                 Ok(())
             })?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&buffers);
+        cmd.set(
+            "set_entity_rotation",
+            lua.create_function(
+                move |_lua, (id, yaw_deg, pitch_deg, roll_deg): (u32, f32, f32, f32)| {
+                    push_cmd!(
+                        b,
+                        ScriptCommand::SetEntityRotation {
+                            id,
+                            yaw_deg,
+                            pitch_deg,
+                            roll_deg,
+                        }
+                    );
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&buffers);
+        cmd.set(
+            "set_wind",
+            lua.create_function(move |_lua, opts: Table| {
+                let enabled = opts.get::<Option<bool>>("enabled").ok().flatten();
+                let strength_scale = opts.get::<Option<f32>>("strength_scale").ok().flatten();
+                let wave_speed = opts.get::<Option<f32>>("wave_speed").ok().flatten();
+                let direction_xz = opts
+                    .get::<Option<Table>>("direction_xz")
+                    .ok()
+                    .flatten()
+                    .and_then(|t| Some([t.get::<f32>(1).ok()?, t.get::<f32>(2).ok()?]))
+                    .or_else(|| {
+                        let dx = opts.get::<Option<f32>>("dir_x").ok().flatten()?;
+                        let dz = opts.get::<Option<f32>>("dir_z").ok().flatten()?;
+                        Some([dx, dz])
+                    });
+                push_cmd!(
+                    b,
+                    ScriptCommand::SetSpatialField {
+                        enabled,
+                        strength_scale,
+                        direction_xz,
+                        wave_speed,
+                    }
+                );
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&buffers);
+        cmd.set(
+            "set_tile_wetness",
+            lua.create_function(move |_lua, (gx, gy, wetness): (i32, i32, u8)| {
+                push_cmd!(b, ScriptCommand::SetTileWetness { gx, gy, wetness });
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&buffers);
+        cmd.set(
+            "set_time_of_day",
+            lua.create_function(move |_lua, time_of_day: Option<f32>| {
+                push_cmd!(b, ScriptCommand::SetTimeOfDay { time_of_day });
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&buffers);
+        cmd.set(
+            "spawn_ripple",
+            lua.create_function(
+                move |_lua, (x, z, amplitude, radius): (f32, f32, f32, f32)| {
+                    push_cmd!(
+                        b,
+                        ScriptCommand::SpawnWaterRipple {
+                            x,
+                            z,
+                            amplitude,
+                            radius,
+                        }
+                    );
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&buffers);
+        cmd.set(
+            "spawn_particle_burst",
+            lua.create_function(
+                move |_lua,
+                      (emitter_id, count, x, y, z): (
+                    u32,
+                    u32,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                )| {
+                    let pos = match (x, y, z) {
+                        (Some(px), Some(py), Some(pz)) => Some([px, py, pz]),
+                        _ => None,
+                    };
+                    push_cmd!(
+                        b,
+                        ScriptCommand::SpawnParticleBurst {
+                            emitter_id,
+                            count,
+                            pos,
+                        }
+                    );
+                    Ok(())
+                },
+            )?,
         )?;
     }
     {
@@ -1429,5 +1612,39 @@ end
         let out2 = step_world_fixed(&mut world, &mut rt, &ScriptInput::default()).unwrap();
         assert_eq!(out2.ui_commands.len(), 1);
         assert!((world.settings.night - 0.85).abs() < 1e-5);
+    }
+
+    #[test]
+    fn v4_luau_bindings_and_state_hash_work() {
+        let script = r#"
+function on_fixed_update(ctx, dt)
+    local first = ctx.world.entities[1]
+    assert(first ~= nil)
+    ctx.cmd.set_entity_rotation(first.id, 30, 8, -5)
+    ctx.cmd.set_wind({ enabled = true, strength_scale = 1.5, direction_xz = { 1, 0 }, wave_speed = 5 })
+    ctx.cmd.set_tile_wetness(0, 0, 220)
+    ctx.cmd.set_time_of_day(0.65)
+    ctx.cmd.spawn_ripple(0.5, -0.5, 0.14, 2.2)
+    ctx.cmd.spawn_particle_burst(1, 12, 0.0, 1.0, 0.0)
+    local fx, fy, fz = ctx.world.sample_field(0.0, 0.5, 0.0)
+    ctx.log(string.format("%.2f,%.2f,%.2f", fx, fy, fz))
+end
+"#;
+        let mut world = World::from_template("arpg");
+        let hash_before = compute_world_state_hash(&world);
+        let mut rt = LuauRuntime::from_source(script, ScriptConfig::default()).unwrap();
+        let out = step_world_fixed(&mut world, &mut rt, &ScriptInput::default()).unwrap();
+        assert_eq!(out.logs.len(), 1);
+        assert_ne!(hash_before, compute_world_state_hash(&world));
+        assert_eq!(world.entities[0].pitch_deg, 8.0);
+        assert_eq!(world.entities[0].roll_deg, -5.0);
+        assert!(world.spatial_field.enabled);
+        assert!((world.tilemap.wetness_at(0, 0) - 220.0 / 255.0).abs() < 1e-3);
+        assert_eq!(world.settings.time_of_day, Some(0.65));
+        assert_eq!(world.ripples.len(), 1);
+        assert_eq!(world.pending_particle_bursts.len(), 1);
+        // Second step sees active wind via sample_field.
+        let out2 = step_world_fixed(&mut world, &mut rt, &ScriptInput::default()).unwrap();
+        assert_ne!(out2.logs[0], "0.00,0.00,0.00");
     }
 }

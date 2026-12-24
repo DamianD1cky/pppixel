@@ -1,21 +1,25 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Vec3};
+use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
+use pppixel_core::field::normalize_dir_xz;
 use pppixel_core::{
     compute_palette_binding_version, Entity, MaterialType, NoisePulse, OcclusionHideVolume,
-    PaletteConfig, PaletteShadingLut, ParticleEmitter, ParticleShape, PixelSpriteAsset, PointLight,
-    PresentScaleMode, SilhouetteMode, TileMap, VoxelModel, VoxelPrefab, World, WorldTransform,
-    Zone,
+    PaletteConfig, PaletteShadingLut, ParticleEmitter, ParticleShape, ParticleSimMode,
+    PixelSpriteAsset, PointLight, PresentScaleMode, SilhouetteMode, TileMap, VoxelModel,
+    VoxelPrefab, World, WorldTransform, Zone, FIXED_PHYSICS_DT, MAX_ACTIVE_RIPPLES,
+    MAX_GERSTNER_WAVES,
 };
 use wgpu::util::DeviceExt;
 
 pub mod face_atlas;
+pub mod gpu_particles;
 pub mod greedy;
 pub mod pixel_ui;
 pub mod voxel_gi;
 
 use face_atlas::{FaceAtlasCache, FaceAtlasKey};
+use gpu_particles::GpuParticlePass;
 use greedy::VoxGreedyVertex;
 use pixel_ui::PixelUiPass;
 use voxel_gi::VoxelGiPass;
@@ -40,6 +44,8 @@ pub enum HotReloadShaderKind {
     VoxelGi,
     PixelResolve,
     PixelUi,
+    ParticlesSim,
+    ParticlesRender,
 }
 
 /// Computes the 256-byte aligned row pitch required by `wgpu::CommandEncoder::copy_texture_to_buffer`.
@@ -170,7 +176,9 @@ pub struct GbufSceneVertex {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct VoxInstanceRaw {
     pub pos_scale: [f32; 4],
-    pub yaw_flash_obj: [f32; 4],
+    pub rot_quat: [f32; 4],
+    pub meta_sway: [f32; 4],
+    pub bounds_y: [f32; 4],
 }
 
 #[repr(C)]
@@ -317,6 +325,8 @@ struct SceneUniforms {
     params1: [f32; 4],
     light_pos_rad: [[f32; 4]; 16],
     light_col_int: [[f32; 4]; 16],
+    wind_params0: [f32; 4],
+    wind_params1: [f32; 4],
 }
 
 #[repr(C)]
@@ -333,6 +343,16 @@ struct ResolveUniforms {
     bg_color_grid: [f32; 4],
     light_pos_rad: [[f32; 4]; 16],
     light_col_int: [[f32; 4]; 16],
+    light_dir_inner: [[f32; 4]; 16],
+    light_outer_wet: [[f32; 4]; 16],
+    atmosphere_params: [f32; 4],
+    fog_color_pad: [f32; 4],
+    tilemap_bounds: [f32; 4],
+    water_params: [f32; 4],
+    gerstner_waves: [[f32; 4]; 4],
+    gerstner_extra: [[f32; 4]; 4],
+    ripples_pos_age: [[f32; 4]; 16],
+    ripples_meta: [[f32; 4]; 16],
 }
 
 #[repr(C)]
@@ -353,6 +373,8 @@ pub struct PixelRenderer {
     surface_format: wgpu::TextureFormat,
     // Pass 0: Compute Voxel GI
     voxel_gi: VoxelGiPass,
+    // Pass 0b & Pass 3: Stateful GPU Compute Particles
+    gpu_particles: GpuParticlePass,
     // Pass 1: 2x Supersampled Compact Voxel G-Buffer
     gbuf_scene_pipeline: wgpu::RenderPipeline,
     gbuf_vox_pipeline: wgpu::RenderPipeline,
@@ -367,6 +389,10 @@ pub struct PixelRenderer {
     resolve_uniform_buf: wgpu::Buffer,
     palette_lut_tex: wgpu::Texture,
     palette_lut_view: wgpu::TextureView,
+    tile_surface_tex: wgpu::Texture,
+    tile_surface_view: wgpu::TextureView,
+    cached_surface_rev: u64,
+    cached_surface_dims: (u32, u32),
     cached_palette_lut: PaletteShadingLut,
     cached_palette_sig: u64,
     ramp_quant_cache: HashMap<([u8; 3], u8), u8>,
@@ -600,12 +626,31 @@ impl PixelRenderer {
         let pixel_ui = PixelUiPass::new(device, queue, &nearest_sampler);
 
         let default_palette = PaletteConfig::default();
-        let cached_palette_lut = default_palette
-            .build_shading_lut()
+        let lut_layers = default_palette
+            .build_shading_lut_layers()
             .expect("default StyleDna palette must build shading LUT");
         let (palette_lut_tex, palette_lut_view) =
-            create_palette_lut_texture(device, queue, &cached_palette_lut);
+            create_palette_lut_array_texture(device, queue, &lut_layers);
+        let cached_palette_lut = lut_layers[0].clone();
         let cached_palette_sig = palette_signature(&default_palette);
+
+        let init_surface_bytes = vec![0u8; 4 * 4 * 4];
+        let (tile_surface_tex, tile_surface_view) = create_rgba_texture(
+            device,
+            queue,
+            "tile_surface_field_rgba8",
+            4,
+            4,
+            &init_surface_bytes,
+        );
+
+        let gpu_particles = GpuParticlePass::new(
+            device,
+            &tile_surface_view,
+            &voxel_gi.occ_view,
+            &palette_lut_view,
+            &nearest_sampler,
+        );
 
         let (gbuf_rt0_view, gbuf_rt1_view, gbuf_depth_view) =
             create_gbuffer_targets(device, virtual_w * 2, virtual_h * 2);
@@ -623,6 +668,7 @@ impl PixelRenderer {
             &voxel_gi.radiance_view,
             &nearest_sampler,
             &linear_sampler,
+            &tile_surface_view,
         );
 
         let present_bind_group = create_present_bg(
@@ -688,6 +734,7 @@ impl PixelRenderer {
         Self {
             surface_format,
             voxel_gi,
+            gpu_particles,
             gbuf_scene_pipeline,
             gbuf_vox_pipeline,
             vox_atlas_bgl,
@@ -700,6 +747,10 @@ impl PixelRenderer {
             resolve_uniform_buf,
             palette_lut_tex,
             palette_lut_view,
+            tile_surface_tex,
+            tile_surface_view,
+            cached_surface_rev: 0,
+            cached_surface_dims: (0, 0),
             cached_palette_lut,
             cached_palette_sig,
             ramp_quant_cache: HashMap::with_capacity(256),
@@ -803,7 +854,59 @@ impl PixelRenderer {
                 Ok(())
             }
             HotReloadShaderKind::PixelUi => self.pixel_ui.reload_shader(device, wgsl_src),
+            HotReloadShaderKind::ParticlesSim => {
+                self.gpu_particles.reload_sim_shader(device, wgsl_src)
+            }
+            HotReloadShaderKind::ParticlesRender => {
+                self.gpu_particles.reload_render_shader(device, wgsl_src)
+            }
         }
+    }
+
+    pub fn reset_gpu_particles(&mut self, queue: &wgpu::Queue, epoch: u64, seed: u64) {
+        self.gpu_particles.reset_for_epoch(queue, epoch, seed);
+    }
+
+    /// Steps only the Pass 0b GPU particle compute shader for deterministic multi-frame headless warmup.
+    pub fn step_gpu_sim_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        dt: f32,
+    ) {
+        if !GpuParticlePass::has_gpu_emitters(world) {
+            return;
+        }
+        self.sync_tile_surface_tex(device, queue, &world.tilemap);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pppixel_gpu_particle_warmup_step"),
+        });
+        if world.style.voxel_gi.enabled {
+            let xforms = world.resolve_all_world_transforms();
+            let az = world.settings.sun_azimuth_deg.to_radians();
+            let el = world.settings.sun_elevation_deg.to_radians();
+            let sun = Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos()).normalize();
+            let gi_resized = self
+                .voxel_gi
+                .execute(device, queue, &mut encoder, world, &xforms, sun);
+            if gi_resized {
+                self.rebuild_resolve_bg(device);
+                self.gpu_particles
+                    .rebind_sim(device, &self.tile_surface_view, &self.voxel_gi.occ_view);
+            }
+        }
+        let (gi_origin, gi_voxel_size, gi_dims) = self.voxel_gi.grid_origin_and_size();
+        self.gpu_particles.encode_step(
+            queue,
+            &mut encoder,
+            world,
+            dt,
+            gi_origin,
+            gi_voxel_size,
+            gi_dims,
+        );
+        queue.submit(Some(encoder.finish()));
     }
 
     /// Hot-reloads a WGSL shader file from disk after `naga` validation.
@@ -856,7 +959,58 @@ impl PixelRenderer {
             &self.voxel_gi.radiance_view,
             &self.nearest_sampler,
             &self.linear_sampler,
+            &self.tile_surface_view,
         );
+    }
+
+    fn sync_tile_surface_tex(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tm: &TileMap,
+    ) {
+        let dims = (tm.width.max(1), tm.height.max(1));
+        if self.cached_surface_rev == tm.revision && self.cached_surface_dims == dims {
+            return;
+        }
+        let bytes = tm.build_surface_field_rgba8();
+        if self.cached_surface_dims != dims {
+            let (tex, view) = create_rgba_texture(
+                device,
+                queue,
+                "tile_surface_field_rgba8",
+                dims.0,
+                dims.1,
+                &bytes,
+            );
+            self.tile_surface_tex = tex;
+            self.tile_surface_view = view;
+            self.cached_surface_dims = dims;
+            self.rebuild_resolve_bg(device);
+            self.gpu_particles
+                .rebind_sim(device, &self.tile_surface_view, &self.voxel_gi.occ_view);
+        } else {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tile_surface_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(dims.0 * 4),
+                    rows_per_image: Some(dims.1),
+                },
+                wgpu::Extent3d {
+                    width: dims.0,
+                    height: dims.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.cached_surface_rev = tm.revision;
     }
 
     fn sync_palette_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, palette: &PaletteConfig) {
@@ -864,14 +1018,16 @@ impl PixelRenderer {
         if sig == self.cached_palette_sig {
             return;
         }
-        if let Ok(lut) = palette.build_shading_lut() {
-            let (tex, view) = create_palette_lut_texture(device, queue, &lut);
+        if let Ok(layers) = palette.build_shading_lut_layers() {
+            let (tex, view) = create_palette_lut_array_texture(device, queue, &layers);
             self.palette_lut_tex = tex;
             self.palette_lut_view = view;
-            self.cached_palette_lut = lut;
+            self.cached_palette_lut = layers[0].clone();
             self.cached_palette_sig = sig;
             self.ramp_quant_cache.clear();
             self.rebuild_resolve_bg(device);
+            self.gpu_particles
+                .rebind_render(device, &self.palette_lut_view, &self.nearest_sampler);
         }
     }
 
@@ -895,6 +1051,7 @@ impl PixelRenderer {
         };
         self.ensure_virtual_size(device, target_w, target_h);
         self.sync_palette_lut(device, queue, &world.style.palette);
+        self.sync_tile_surface_tex(device, queue, &world.tilemap);
 
         self.gbuf_scratch_verts.clear();
         self.overlay_scratch_verts.clear();
@@ -1005,11 +1162,10 @@ impl PixelRenderer {
             if occluded_by_volume {
                 continue;
             }
-            let wt = world_xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-                pos: ent.pos,
-                yaw_deg: ent.yaw_deg,
-                scale: ent.scale,
-            });
+            let wt = world_xforms
+                .get(&ent.id)
+                .copied()
+                .unwrap_or_else(|| WorldTransform::from_entity(ent));
             let is_sel = world.selected_entity == Some(ent.id);
             let mut rendered_custom = false;
             if let Some(model) = world.resolve_entity_vox(ent) {
@@ -1034,14 +1190,13 @@ impl PixelRenderer {
                     voxel_world_size,
                 );
                 let scale = wt.scale.clamp(0.3, 3.0);
-                let yaw_rad = wt.yaw_deg.to_radians();
+                let rot_q = wt.quat();
                 // Push any translucent glass quads to Pass 3 alpha list
                 if !entry.glass_vertices.is_empty() {
-                    let rot = Mat3::from_rotation_y(yaw_rad);
                     let wp_base = Vec3::from_array(wt.pos);
                     for gv in &entry.glass_vertices {
-                        let p = wp_base + rot * (Vec3::from_array(gv.pos) * scale);
-                        let n = (rot * Vec3::from_array(gv.normal)).normalize();
+                        let p = wp_base + rot_q * (Vec3::from_array(gv.pos) * scale);
+                        let n = (rot_q * Vec3::from_array(gv.normal)).normalize();
                         self.alpha_scratch_verts.push(Vertex {
                             pos: p.to_array(),
                             normal: n.to_array(),
@@ -1049,6 +1204,8 @@ impl PixelRenderer {
                         });
                     }
                 }
+                let model_min_y = -model.pivot[1] * voxel_world_size;
+                let model_height = (model.size[1].max(1) as f32) * voxel_world_size;
                 let batch_sort_key = format!("{}#{}", key.asset_path, key.content_hash);
                 vox_batches
                     .entry(batch_sort_key)
@@ -1056,12 +1213,14 @@ impl PixelRenderer {
                     .1
                     .push(VoxInstanceRaw {
                         pos_scale: [wt.pos[0], wt.pos[1], wt.pos[2], scale],
-                        yaw_flash_obj: [
-                            yaw_rad,
+                        rot_quat: [rot_q.x, rot_q.y, rot_q.z, rot_q.w],
+                        meta_sway: [
                             ent.hit_flash,
                             (ent.id & 0xFFFF) as f32,
                             if ent.emissive > 0.5 { 1.0 } else { 0.0 },
+                            ent.sway_strength.clamp(0.0, 4.0),
                         ],
+                        bounds_y: [model_min_y, model_height.max(0.05), 0.0, 0.0],
                     });
                 self.raw_scratch_verts.clear();
                 emit_vox_shadow_and_ring(wt, model, voxel_world_size, is_sel, &mut self.raw_scratch_verts);
@@ -1109,6 +1268,8 @@ impl PixelRenderer {
                 let mut posed = ent.clone();
                 posed.pos = wt.pos;
                 posed.yaw_deg = wt.yaw_deg;
+                posed.pitch_deg = wt.pitch_deg;
+                posed.roll_deg = wt.roll_deg;
                 posed.scale = wt.scale;
                 self.raw_scratch_verts.clear();
                 build_entity_voxel_mesh(&posed, world.time, is_sel, &mut self.raw_scratch_verts);
@@ -1289,11 +1450,36 @@ impl PixelRenderer {
 
         let mut light_pos_rad = [[0.0f32; 4]; 16];
         let mut light_col_int = [[0.0f32; 4]; 16];
+        let mut light_dir_inner = [[0.0, -1.0, 0.0, -2.0f32]; 16];
+        let mut light_outer_wet = [[-2.0, 1.0, 0.0, 0.0f32]; 16];
         let lcount = world.lights.len().min(16);
         for (idx, l) in world.lights.iter().take(16).enumerate() {
             let flick = 1.0 + (world.time * 8.3 + (l.id as f32) * 2.1).sin() * l.flicker * 0.35;
             light_pos_rad[idx] = [l.pos[0], l.pos[1], l.pos[2], l.radius];
             light_col_int[idx] = [l.color[0], l.color[1], l.color[2], l.intensity * flick];
+            let ldir = Vec3::from_array(l.dir).normalize_or_zero();
+            let safe_dir = if ldir.length_squared() > 1e-4 {
+                ldir
+            } else {
+                Vec3::NEG_Y
+            };
+            let is_spot = l.outer_cone_deg < 179.5;
+            let inner_cos = if is_spot {
+                l.inner_cone_deg.clamp(1.0, 179.0).to_radians().cos()
+            } else {
+                -2.0
+            };
+            let outer_cos = if is_spot {
+                l.outer_cone_deg
+                    .max(l.inner_cone_deg + 0.5)
+                    .clamp(1.5, 179.5)
+                    .to_radians()
+                    .cos()
+            } else {
+                -2.0
+            };
+            light_dir_inner[idx] = [safe_dir.x, safe_dir.y, safe_dir.z, inner_cos];
+            light_outer_wet[idx] = [outer_cos, l.wet_specular_boost.clamp(0.0, 8.0), 0.0, 0.0];
         }
 
         // PASS 0: Compute Shader Voxel GI
@@ -1302,8 +1488,38 @@ impl PixelRenderer {
             .execute(device, queue, encoder, world, &world_xforms, sun);
         if gi_resized {
             self.rebuild_resolve_bg(device);
+            self.gpu_particles
+                .rebind_sim(device, &self.tile_surface_view, &self.voxel_gi.occ_view);
         }
         let (gi_origin, gi_voxel_size, gi_dims) = self.voxel_gi.grid_origin_and_size();
+
+        // PASS 0b: Optional 60Hz GPU Compute Particles
+        if GpuParticlePass::has_gpu_emitters(world) {
+            self.gpu_particles.encode_step(
+                queue,
+                encoder,
+                world,
+                FIXED_PHYSICS_DT,
+                gi_origin,
+                gi_voxel_size,
+                gi_dims,
+            );
+            self.gpu_particles.prepare_render_uniforms(
+                queue,
+                vp,
+                self.virtual_w,
+                self.virtual_h,
+                world,
+                sun,
+            );
+        }
+
+        let sf = &world.spatial_field;
+        let wind_dir = if sf.enabled {
+            normalize_dir_xz(sf.direction_xz)
+        } else {
+            Vec2::ZERO
+        };
 
         let scene_uni = SceneUniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -1322,6 +1538,18 @@ impl PixelRenderer {
             ],
             light_pos_rad,
             light_col_int,
+            wind_params0: [
+                wind_dir.x,
+                wind_dir.y,
+                sf.base_strength * sf.strength_scale,
+                sf.wave_speed.max(0.25),
+            ],
+            wind_params1: [
+                sf.origin_xz[0],
+                sf.origin_xz[1],
+                sf.gust_amp * sf.strength_scale,
+                sf.gust_freq,
+            ],
         };
         queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&scene_uni));
 
@@ -1336,6 +1564,26 @@ impl PixelRenderer {
             SilhouetteMode::SolidColor => 1.0,
             SilhouetteMode::Off => 2.0,
         };
+        let ws = &world.water_surface;
+        let wave_count = ws.waves.len().min(MAX_GERSTNER_WAVES);
+        let mut gerstner_waves = [[0.0f32; 4]; 4];
+        let mut gerstner_extra = [[0.0f32; 4]; 4];
+        for (wi, w) in ws.waves.iter().take(MAX_GERSTNER_WAVES).enumerate() {
+            gerstner_waves[wi] = [w.dir_xz[0], w.dir_xz[1], w.amplitude, w.wavelength.max(0.25)];
+            gerstner_extra[wi] = [
+                w.speed,
+                w.steepness,
+                if wi == 0 { ws.foam_shore_width } else { 0.0 },
+                0.0,
+            ];
+        }
+        let mut ripples_pos_age = [[0.0f32; 4]; 16];
+        let mut ripples_meta = [[0.0f32; 4]; 16];
+        for (ri, r) in world.ripples.iter().take(MAX_ACTIVE_RIPPLES).enumerate() {
+            ripples_pos_age[ri] = [r.pos_xz[0], r.pos_xz[1], r.age, 1.0];
+            ripples_meta[ri] = [r.amplitude, r.radius.max(0.15), r.speed, r.decay.max(0.25)];
+        }
+
         let resolve_uni = ResolveUniforms {
             inv_view_proj: inv_vp.to_cols_array_2d(),
             sun_dir_night: [sun.x, sun.y, sun.z, night],
@@ -1373,6 +1621,36 @@ impl PixelRenderer {
             ],
             light_pos_rad,
             light_col_int,
+            light_dir_inner,
+            light_outer_wet,
+            atmosphere_params: [
+                world.settings.effective_time_of_day(),
+                world.settings.fog_density.max(0.0),
+                world.settings.global_wetness.clamp(0.0, 1.0),
+                if ws.enabled { 1.0 } else { 0.0 },
+            ],
+            fog_color_pad: [
+                world.settings.fog_color[0],
+                world.settings.fog_color[1],
+                world.settings.fog_color[2],
+                ws.water_level_y,
+            ],
+            tilemap_bounds: [
+                0.0,
+                0.0,
+                world.tilemap.width.max(1) as f32,
+                world.tilemap.height.max(1) as f32,
+            ],
+            water_params: [
+                wave_count as f32,
+                ws.caustic_intensity.clamp(0.0, 4.0),
+                ws.reflection_vertical_scale.clamp(0.15, 2.0),
+                ws.reflection_intensity.clamp(0.0, 4.0),
+            ],
+            gerstner_waves,
+            gerstner_extra,
+            ripples_pos_age,
+            ripples_meta,
         };
         queue.write_buffer(&self.resolve_uniform_buf, 0, bytemuck::bytes_of(&resolve_uni));
 
@@ -1477,7 +1755,13 @@ impl PixelRenderer {
         }
 
         // PASS 3: Forward Translucent, 2D Sprites & 3D Gizmo Overlays (W x H, read-only depth)
-        if sprite_vert_count > 0 || overlay_vert_count > 0 || alpha_vert_count > 0 {
+        let has_gpu_particles =
+            GpuParticlePass::has_gpu_emitters(world) && self.gpu_particles.active_count() > 0;
+        if sprite_vert_count > 0
+            || overlay_vert_count > 0
+            || alpha_vert_count > 0
+            || has_gpu_particles
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pass3_forward_translucent_and_gizmos"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1519,6 +1803,9 @@ impl PixelRenderer {
                 pass.set_bind_group(0, &self.scene_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.alpha_vertex_buf.slice(..));
                 pass.draw(0..alpha_vert_count as u32, 0..1);
+                draw_calls += 1;
+            }
+            if has_gpu_particles && self.gpu_particles.draw(&mut pass) {
                 draw_calls += 1;
             }
         }
@@ -1711,6 +1998,17 @@ fn palette_signature(palette: &PaletteConfig) -> u64 {
             mix(b);
         }
     }
+    for v in palette
+        .dusk_highlight_shift
+        .into_iter()
+        .chain(palette.dusk_shadow_shift)
+        .chain(palette.night_highlight_shift)
+        .chain(palette.night_shadow_shift)
+    {
+        for b in v.to_bits().to_le_bytes() {
+            mix(b);
+        }
+    }
     for ramp in &palette.ramps {
         mix(ramp.id);
         mix(ramp.material.as_u8());
@@ -1817,25 +2115,67 @@ fn split_raw_verts_to_gbuf_or_overlay(
     }
 }
 
-fn create_palette_lut_texture(
+fn create_palette_lut_array_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    lut: &PaletteShadingLut,
+    layers: &[PaletteShadingLut; 3],
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let w = lut.width.max(2);
+    let w = layers[0].width.max(2);
     let h = 256u32;
-    let mut expanded = vec![0u8; (w * h * 4) as usize];
-    for ramp_id in 0..256u32 {
-        let src_row = (lut.ramp_row_index[ramp_id as usize] as u32).min(lut.height.saturating_sub(1));
-        let src_off = (src_row * w * 4) as usize;
-        let dst_off = (ramp_id * w * 4) as usize;
-        let row_bytes = (w * 4) as usize;
-        if src_off + row_bytes <= lut.rgba.len() && dst_off + row_bytes <= expanded.len() {
-            expanded[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&lut.rgba[src_off..src_off + row_bytes]);
+    let layer_bytes = (w * h * 4) as usize;
+    let mut expanded = vec![0u8; layer_bytes * 3];
+    for (layer_idx, lut) in layers.iter().enumerate() {
+        let layer_base = layer_idx * layer_bytes;
+        for ramp_id in 0..256u32 {
+            let src_row =
+                (lut.ramp_row_index[ramp_id as usize] as u32).min(lut.height.saturating_sub(1));
+            let src_off = (src_row * w * 4) as usize;
+            let dst_off = layer_base + (ramp_id * w * 4) as usize;
+            let row_bytes = (w * 4) as usize;
+            if src_off + row_bytes <= lut.rgba.len() && dst_off + row_bytes <= expanded.len() {
+                expanded[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&lut.rgba[src_off..src_off + row_bytes]);
+            }
         }
     }
-    create_rgba_texture(device, queue, "palette_shading_lut_256", w, h, &expanded)
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("palette_shading_lut_256_x3"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 3,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &expanded,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 3,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (tex, view)
 }
 
 fn create_gbuffer_targets(
@@ -1934,7 +2274,7 @@ fn create_resolve_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
                     multisampled: false,
                 },
                 count: None,
@@ -1959,6 +2299,16 @@ fn create_resolve_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 binding: 7,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
                 count: None,
             },
         ],
@@ -2020,6 +2370,7 @@ fn create_resolve_bg(
     voxel_gi: &wgpu::TextureView,
     nearest_sampler: &wgpu::Sampler,
     linear_sampler: &wgpu::Sampler,
+    tile_surface: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pixel_resolve_bg"),
@@ -2033,6 +2384,7 @@ fn create_resolve_bg(
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(voxel_gi) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(nearest_sampler) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(linear_sampler) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(tile_surface) },
         ],
     })
 }
@@ -2149,7 +2501,9 @@ fn create_scene_and_present_pipelines(
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
                         3 => Float32x4,
-                        4 => Float32x4
+                        4 => Float32x4,
+                        5 => Float32x4,
+                        6 => Float32x4
                     ],
                 },
             ],
@@ -2485,17 +2839,17 @@ fn push_quad(out: &mut Vec<Vertex>, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, norm
     out.push(Vertex { pos: p3.to_array(), normal: n, color_mat: cm });
 }
 
-fn push_box(out: &mut Vec<Vertex>, center: Vec3, half: Vec3, rot_y: f32, color: [f32; 3], mat: f32) {
-    let rot = Mat3::from_rotation_y(rot_y);
+fn push_box_quat(out: &mut Vec<Vertex>, center: Vec3, half: Vec3, rot: Quat, color: [f32; 3], mat: f32) {
     let x = rot * Vec3::new(half.x, 0.0, 0.0);
-    let y = Vec3::new(0.0, half.y, 0.0);
+    let y = rot * Vec3::new(0.0, half.y, 0.0);
     let z = rot * Vec3::new(0.0, 0.0, half.z);
     let nx = (rot * Vec3::X).normalize();
+    let ny = (rot * Vec3::Y).normalize();
     let nz = (rot * Vec3::Z).normalize();
 
     let side_c = [color[0] * 0.88, color[1] * 0.88, color[2] * 0.88];
     // +Y top
-    push_quad(out, center - x + y - z, center - x + y + z, center + x + y + z, center + x + y - z, Vec3::Y, color, mat);
+    push_quad(out, center - x + y - z, center - x + y + z, center + x + y + z, center + x + y - z, ny, color, mat);
     // +Z front
     push_quad(out, center - x - y + z, center + x - y + z, center + x + y + z, center - x + y + z, nz, side_c, mat);
     // -Z back
@@ -2504,6 +2858,10 @@ fn push_box(out: &mut Vec<Vertex>, center: Vec3, half: Vec3, rot_y: f32, color: 
     push_quad(out, center + x - y + z, center + x - y - z, center + x + y - z, center + x + y + z, nx, side_c, mat);
     // -X left
     push_quad(out, center - x - y - z, center - x - y + z, center - x + y + z, center - x + y - z, -nx, side_c, mat);
+}
+
+fn push_box(out: &mut Vec<Vertex>, center: Vec3, half: Vec3, rot_y: f32, color: [f32; 3], mat: f32) {
+    push_box_quat(out, center, half, Quat::from_rotation_y(rot_y), color, mat);
 }
 
 fn build_tilemap_mesh(tm: &TileMap, out: &mut Vec<Vertex>) {
@@ -2595,6 +2953,14 @@ fn build_entity_voxel_mesh(ent: &Entity, time: f32, selected: bool, out: &mut Ve
     let base = Vec3::new(ent.pos[0], ent.pos[1], ent.pos[2]);
     let s = ent.scale.clamp(0.3, 3.0);
     let rot = ent.yaw_deg.to_radians();
+    let ent_q = Quat::from_euler(
+        EulerRot::YXZ,
+        ent.yaw_deg.to_radians(),
+        ent.pitch_deg.to_radians(),
+        ent.roll_deg.to_radians(),
+    );
+    let has_3d_tilt = ent.pitch_deg.abs() > 1e-3 || ent.roll_deg.abs() > 1e-3;
+    let start_idx = out.len();
     let flash = ent.hit_flash.clamp(0.0, 1.0);
     let c = [
         ent.color[0] + (1.0 - ent.color[0]) * flash,
@@ -2699,6 +3065,15 @@ fn build_entity_voxel_mesh(ent: &Entity, time: f32, selected: bool, out: &mut Ve
 
     if selected {
         push_ring(out, base + Vec3::new(0.0, 0.05, 0.0), 0.72 * s, 0.08, 16, [0.98, 0.82, 0.36]);
+    }
+    if has_3d_tilt {
+        let yaw_inv = Quat::from_rotation_y(-rot);
+        let delta_q = (ent_q * yaw_inv).normalize();
+        for v in &mut out[start_idx..] {
+            let rel = Vec3::from_array(v.pos) - base;
+            v.pos = (base + delta_q * rel).to_array();
+            v.normal = (delta_q * Vec3::from_array(v.normal)).normalize().to_array();
+        }
     }
 }
 
@@ -2958,7 +3333,7 @@ fn build_particle_emitter_mesh(
     if selected {
         push_ring(out, Vec3::new(origin.x, origin.y.max(0.26) + 0.04, origin.z), 0.55, 0.06, 18, [0.46, 0.96, 0.86]);
     }
-    if !em.enabled || em.count == 0 {
+    if !em.enabled || em.count == 0 || em.sim_mode == ParticleSimMode::GpuStateful {
         return;
     }
     let life = em.lifetime.clamp(0.2, 8.0);
@@ -3176,11 +3551,10 @@ fn build_collider_gizmos(world: &World, xforms: &BTreeMap<u32, WorldTransform>, 
         if (!ent.solid && !ent.is_trigger) || !ent.active {
             continue;
         }
-        let wt = xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-            pos: ent.pos,
-            yaw_deg: ent.yaw_deg,
-            scale: ent.scale,
-        });
+        let wt = xforms
+            .get(&ent.id)
+            .copied()
+            .unwrap_or_else(|| WorldTransform::from_entity(ent));
         let col = if ent.is_trigger {
             [0.86, 0.36, 0.98]
         } else {
@@ -3256,11 +3630,10 @@ fn build_trigger_overlays_alpha(world: &World, xforms: &BTreeMap<u32, WorldTrans
         if !ent.is_trigger || !ent.active {
             continue;
         }
-        let wt = xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-            pos: ent.pos,
-            yaw_deg: ent.yaw_deg,
-            scale: ent.scale,
-        });
+        let wt = xforms
+            .get(&ent.id)
+            .copied()
+            .unwrap_or_else(|| WorldTransform::from_entity(ent));
         let y = wt.pos[1] + 0.16;
         let hx = ent.half_extents[0].max(0.2) * wt.scale;
         let hz = ent.half_extents[1].max(0.2) * wt.scale;
@@ -3516,5 +3889,180 @@ mod tests {
             .expect("post-reload render_to_rgba failed");
         assert_eq!((w2, h2), (480, 270));
         assert_eq!(rgba, rgba2);
+    }
+
+    fn try_create_headless_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            }))
+        })?;
+        pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("pppixel_v4_test_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                memory_hints: Default::default(),
+            },
+            None,
+        ))
+        .ok()
+    }
+
+    fn mean_luma_center_roi(rgba: &[u8], w: u32, h: u32) -> f32 {
+        let mut sum = 0.0f64;
+        let mut count = 0u64;
+        let x0 = w / 4;
+        let x1 = (w * 3) / 4;
+        let y0 = h / 4;
+        let y1 = (h * 3) / 4;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = ((y * w + x) * 4) as usize;
+                sum += 0.299 * (rgba[off] as f64)
+                    + 0.587 * (rgba[off + 1] as f64)
+                    + 0.114 * (rgba[off + 2] as f64);
+                count += 1;
+            }
+        }
+        (sum / count.max(1) as f64) as f32
+    }
+
+    #[test]
+    fn v4_wetness_specular_water_reflections_and_gpu_particles_headless() {
+        validate_wgsl_source("shaders.wgsl", include_str!("shaders.wgsl")).unwrap();
+        validate_wgsl_source("pixel_resolve.wgsl", include_str!("pixel_resolve.wgsl")).unwrap();
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = PixelRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, 320, 180);
+
+        // 1. Wetness spotlight specular boost + DebugView::Wetness
+        let mut wet_world = World::template_arpg();
+        wet_world.entities.clear();
+        wet_world.lights.clear();
+        wet_world.style.camera.virtual_resolution = [320, 180];
+        wet_world.style.voxel_gi.enabled = false;
+        wet_world.settings.night = 0.85;
+        wet_world.settings.time_of_day = Some(0.85);
+        wet_world.camera.target = [10.0, 10.0];
+        wet_world.camera.zoom = 1.6;
+        let lid = wet_world.add_light("Spot", [10.0, 2.2, 10.0], [1.0, 0.92, 0.78], 8.0, 3.2, 0.0);
+        if let Some(l) = wet_world.lights.iter_mut().find(|l| l.id == lid) {
+            l.dir = [0.0, -1.0, 0.0];
+            l.inner_cone_deg = 40.0;
+            l.outer_cone_deg = 65.0;
+            l.wet_specular_boost = 2.6;
+        }
+        let (_, _, dry_rgba) = renderer.render_to_rgba(&device, &queue, &wet_world).unwrap();
+        let dry_luma = mean_luma_center_roi(&dry_rgba, 320, 180);
+
+        for gy in 6..15 {
+            for gx in 6..15 {
+                wet_world.tilemap.set_wetness(gx, gy, 255);
+            }
+        }
+        let (_, _, wet_rgba) = renderer.render_to_rgba(&device, &queue, &wet_world).unwrap();
+        let wet_luma = mean_luma_center_roi(&wet_rgba, 320, 180);
+        assert!(
+            wet_luma >= dry_luma * 1.15,
+            "expected wet spotlight luma ({wet_luma}) >= 1.15x dry ({dry_luma})"
+        );
+
+        wet_world.settings.debug_view = pppixel_core::DebugView::Wetness;
+        let (_, _, wet_dbg) = renderer.render_to_rgba(&device, &queue, &wet_world).unwrap();
+        assert!(wet_dbg.as_chunks::<4>().0.iter().any(|px| px[0] > 200 && px[0] == px[1] && px[1] == px[2]));
+
+        // 2. Analytic water reflections + ripple difference
+        let mut water_world = World::template_arpg();
+        water_world.entities.clear();
+        water_world.lights.clear();
+        water_world.style.camera.virtual_resolution = [320, 180];
+        water_world.style.voxel_gi.enabled = false;
+        water_world.settings.night = 0.9;
+        water_world.settings.time_of_day = Some(0.9);
+        water_world.water_surface.enabled = true;
+        for gy in 4..16 {
+            for gx in 4..16 {
+                water_world.tilemap.set(gx, gy, 4, 0);
+            }
+        }
+        water_world.camera.target = [10.0, 10.0];
+        water_world.camera.zoom = 1.6;
+        let (_, _, dark_water) = renderer.render_to_rgba(&device, &queue, &water_world).unwrap();
+        let dark_luma = mean_luma_center_roi(&dark_water, 320, 180);
+
+        water_world.add_light("DockLamp", [10.0, 1.8, 10.0], [1.0, 0.85, 0.45], 7.0, 2.8, 0.0);
+        let (_, _, lit_water) = renderer.render_to_rgba(&device, &queue, &water_world).unwrap();
+        let lit_luma = mean_luma_center_roi(&lit_water, 320, 180);
+        assert!(
+            lit_luma >= dark_luma * 1.25,
+            "expected lit water reflection luma ({lit_luma}) >= 1.25x dark ({dark_luma})"
+        );
+
+        pppixel_core::push_ripple(
+            &mut water_world.ripples,
+            pppixel_core::RippleImpulse {
+                pos_xz: [10.0, 10.0],
+                age: 0.35,
+                amplitude: 0.14,
+                radius: 0.65,
+                speed: 1.8,
+                decay: 0.8,
+            },
+        );
+        let (_, _, ripple_water) = renderer.render_to_rgba(&device, &queue, &water_world).unwrap();
+        assert_ne!(lit_water, ripple_water, "ripple impulse should alter water pixels");
+
+        // 3. GPU Compute Particles determinism + hot-reload
+        let mut p_world = World::template_arpg();
+        p_world.style.camera.virtual_resolution = [320, 180];
+        p_world.spatial_field.enabled = true;
+        let em_id = p_world.add_emitter("leaves", [10.0, 2.2, 10.0]);
+        if let Some(em) = p_world.emitters.iter_mut().find(|e| e.id == em_id) {
+            em.max_particles = 2048;
+        }
+        p_world.sim_epoch = 42;
+        renderer.reset_gpu_particles(&queue, p_world.sim_epoch, 43);
+        for _ in 0..8 {
+            p_world.time += FIXED_PHYSICS_DT;
+            renderer.step_gpu_sim_only(&device, &queue, &p_world, FIXED_PHYSICS_DT);
+        }
+        let (_, _, p_img1) = renderer.render_to_rgba(&device, &queue, &p_world).unwrap();
+
+        p_world.time = 0.0;
+        renderer.reset_gpu_particles(&queue, p_world.sim_epoch, 43);
+        for _ in 0..8 {
+            p_world.time += FIXED_PHYSICS_DT;
+            renderer.step_gpu_sim_only(&device, &queue, &p_world, FIXED_PHYSICS_DT);
+        }
+        let (_, _, p_img2) = renderer.render_to_rgba(&device, &queue, &p_world).unwrap();
+        assert!(p_img1 == p_img2, "GPU particles with identical seed must be deterministic");
+
+        renderer
+            .reload_wgsl_from_source(
+                &device,
+                HotReloadShaderKind::ParticlesSim,
+                include_str!("particles_sim.wgsl"),
+            )
+            .unwrap();
+        renderer
+            .reload_wgsl_from_source(
+                &device,
+                HotReloadShaderKind::ParticlesRender,
+                include_str!("particles_render.wgsl"),
+            )
+            .unwrap();
+        assert!(renderer
+            .reload_wgsl_from_source(&device, HotReloadShaderKind::ParticlesSim, "broken wgsl")
+            .is_err());
     }
 }

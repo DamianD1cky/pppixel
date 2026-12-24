@@ -15,6 +15,11 @@ use pppixel_script::{
     DEFAULT_PLAYABLE_SCRIPT,
 };
 use pppixel_studio::{
+    ui::{
+        draw_director_ui,
+        state::{ToastKind, UiState},
+        theme::install_fonts_and_theme,
+    },
     export_native_game_bundle, export_pppak_v2, GizmoAxis, GizmoTool, HotReloadKind, PlayState,
     StudioSession,
 };
@@ -206,6 +211,116 @@ fn studio_startup_gizmo_play_rollback_and_atomic_save() {
         pre_play_hash, post_stop_hash,
         "Stop must rollback World 100% losslessly from memory snapshot"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn studio_new_ui_undo_redo_create_project_and_headless_layout() {
+    let root = temp_dir("new_ui_project");
+    let mut session =
+        StudioSession::create_project_on_disk(&root, "ui_smoke_game", "arpg", "coastal-clockwork")
+            .expect("create_project_on_disk");
+    assert!(!session.is_template_session);
+    assert!(session.reloader.is_some());
+
+    // Verify Undo / Redo + Duplicate
+    let initial_count = session.world.entities.len();
+    let spawned_id = session.spawn_prefab_entity(pppixel_core::VoxelPrefab::Crystal);
+    assert_eq!(session.world.entities.len(), initial_count + 1);
+    assert!(session.can_undo());
+
+    let dup_id = session.duplicate_selected().expect("duplicate entity");
+    assert_ne!(dup_id, spawned_id);
+    assert_eq!(session.world.entities.len(), initial_count + 2);
+
+    assert!(session.undo().is_some());
+    assert_eq!(session.world.entities.len(), initial_count + 1);
+    assert!(session.can_redo());
+    assert!(session.redo().is_some());
+    assert_eq!(session.world.entities.len(), initial_count + 2);
+
+    // Run full egui Director UI layout across all modes and modals headlessly
+    let ctx = egui::Context::default();
+    install_fonts_and_theme(&ctx);
+    let mut ui_state = UiState::new(true);
+    ui_state.push_toast(
+        ToastKind::HotReload,
+        "VOX 体素热更新 (12.4ms)",
+        "assets/vox/cottage.vox",
+        None,
+    );
+    let mut desired_vp = [960u32, 540];
+
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1460.0, 880.0),
+        )),
+        ..Default::default()
+    };
+
+    // Pass 1: Entity selected + Welcome modal
+    let out1 = ctx.run(raw_input.clone(), |c| {
+        draw_director_ui(
+            c,
+            &mut session,
+            &mut ui_state,
+            &mut desired_vp,
+            egui::TextureId::Managed(0),
+            960,
+            540,
+            "Vulkan (Software)",
+            60.0,
+        );
+    });
+    assert!(!out1.shapes.is_empty(), "Director UI must emit shapes");
+    assert!(desired_vp[0] >= 160 && desired_vp[1] >= 120);
+
+    // Pass 2: Empty selection (Style DNA Overview) + Command Palette + Agent modal + Export modal
+    session.world.selected_entity = None;
+    session.world.selected_light = None;
+    ui_state.show_welcome = false;
+    ui_state.show_cmd_palette = true;
+    ui_state.show_agent_modal = true;
+    ui_state.show_export_modal = true;
+    let out2 = ctx.run(raw_input.clone(), |c| {
+        draw_director_ui(
+            c,
+            &mut session,
+            &mut ui_state,
+            &mut desired_vp,
+            egui::TextureId::Managed(0),
+            960,
+            540,
+            "Metal (Apple M3)",
+            60.0,
+        );
+    });
+    assert!(out2.shapes.len() > 20);
+
+    // Pass 3: Play mode banner + perimeter glow + camera anim step
+    ui_state.show_cmd_palette = false;
+    ui_state.show_agent_modal = false;
+    ui_state.show_export_modal = false;
+    ui_state.animate_camera_to(&session.world, [10.0, 10.0], 45.0, 46.0, 1.2);
+    assert!(ui_state.step_camera_anim(&mut session.world, 0.14));
+    session.enter_play_mode().expect("enter play");
+    let out3 = ctx.run(raw_input, |c| {
+        draw_director_ui(
+            c,
+            &mut session,
+            &mut ui_state,
+            &mut desired_vp,
+            egui::TextureId::Managed(0),
+            960,
+            540,
+            "Metal (Apple M3)",
+            60.0,
+        );
+    });
+    assert!(!out3.shapes.is_empty());
+    session.stop_play_mode();
 
     let _ = fs::remove_dir_all(&root);
 }

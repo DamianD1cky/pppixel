@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use glam::Vec3;
+use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{Entity, TileMap, WorldTransform};
@@ -184,24 +184,31 @@ pub fn resolve_entity_world_transform(entities: &[Entity], entity_id: u32) -> Op
     }
     let root = chain.last().unwrap();
     let mut pos = Vec3::from_array(root.pos);
-    let mut yaw = root.yaw_deg;
+    let mut rot = Quat::from_euler(
+        EulerRot::YXZ,
+        root.yaw_deg.to_radians(),
+        root.pitch_deg.to_radians(),
+        root.roll_deg.to_radians(),
+    );
     let mut scale = root.scale.max(0.05);
     for ent in chain.iter().rev().skip(1) {
-        let rad = yaw.to_radians();
-        let c = rad.cos();
-        let s = rad.sin();
-        let lx = ent.pos[0] * scale;
-        let ly = ent.pos[1] * scale;
-        let lz = ent.pos[2] * scale;
-        let rx = lx * c + lz * s;
-        let rz = -lx * s + lz * c;
-        pos += Vec3::new(rx, ly, rz);
-        yaw += ent.yaw_deg;
+        let local_pos = Vec3::from_array(ent.pos) * scale;
+        pos += rot * local_pos;
+        let local_rot = Quat::from_euler(
+            EulerRot::YXZ,
+            ent.yaw_deg.to_radians(),
+            ent.pitch_deg.to_radians(),
+            ent.roll_deg.to_radians(),
+        );
+        rot = (rot * local_rot).normalize();
         scale = (scale * ent.scale).max(0.05);
     }
+    let (yaw_r, pitch_r, roll_r) = rot.to_euler(EulerRot::YXZ);
     Some(WorldTransform {
         pos: pos.to_array(),
-        yaw_deg: yaw,
+        yaw_deg: yaw_r.to_degrees(),
+        pitch_deg: pitch_r.to_degrees(),
+        roll_deg: roll_r.to_degrees(),
         scale,
     })
 }
@@ -518,11 +525,10 @@ fn apply_world_delta_to_entity(
     dz: f32,
 ) {
     let ent_id = entities[idx].id;
-    let wt = xforms.get(&ent_id).copied().unwrap_or(WorldTransform {
-        pos: entities[idx].pos,
-        yaw_deg: entities[idx].yaw_deg,
-        scale: entities[idx].scale,
-    });
+    let wt = xforms
+        .get(&ent_id)
+        .copied()
+        .unwrap_or_else(|| WorldTransform::from_entity(&entities[idx]));
     let mut applied_dx = 0.0f32;
     let mut applied_dz = 0.0f32;
     let try_x = wt.pos[0] + dx;
@@ -571,11 +577,10 @@ pub fn resolve_entity_overlaps(
         if (!ent.solid && !ent.is_trigger) || !ent.active {
             continue;
         }
-        let wt = xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-            pos: ent.pos,
-            yaw_deg: ent.yaw_deg,
-            scale: ent.scale,
-        });
+        let wt = xforms
+            .get(&ent.id)
+            .copied()
+            .unwrap_or_else(|| WorldTransform::from_entity(ent));
         let (min_x, min_z, max_x, max_z) = entity_aabb_world(ent, wt);
         grid.insert(idx, min_x, min_z, max_x, max_z);
     }
@@ -590,16 +595,14 @@ pub fn resolve_entity_overlaps(
         if !trigger_pair && !a_dyn && !b_dyn {
             continue;
         }
-        let wt_a = xforms.get(&entities[i].id).copied().unwrap_or(WorldTransform {
-            pos: entities[i].pos,
-            yaw_deg: entities[i].yaw_deg,
-            scale: entities[i].scale,
-        });
-        let wt_b = xforms.get(&entities[j].id).copied().unwrap_or(WorldTransform {
-            pos: entities[j].pos,
-            yaw_deg: entities[j].yaw_deg,
-            scale: entities[j].scale,
-        });
+        let wt_a = xforms
+            .get(&entities[i].id)
+            .copied()
+            .unwrap_or_else(|| WorldTransform::from_entity(&entities[i]));
+        let wt_b = xforms
+            .get(&entities[j].id)
+            .copied()
+            .unwrap_or_else(|| WorldTransform::from_entity(&entities[j]));
         let Some(([nx, nz], depth, pt)) =
             compute_entity_overlap_world(&entities[i], wt_a, &entities[j], wt_b)
         else {
@@ -707,11 +710,10 @@ pub fn step_physics(
             if ent.body_type != "dynamic" {
                 continue;
             }
-            let wt = xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-                pos: ent.pos,
-                yaw_deg: ent.yaw_deg,
-                scale: ent.scale,
-            });
+            let wt = xforms
+                .get(&ent.id)
+                .copied()
+                .unwrap_or_else(|| WorldTransform::from_entity(ent));
             ent.vel[1] += settings.gravity * ent.gravity_scale * sub_dt;
             let total_dx = ent.vel[0] * sub_dt;
             let total_dz = ent.vel[2] * sub_dt;
@@ -922,11 +924,10 @@ pub fn raycast_world(
         if Some(ent.id) == ignore_entity_id || !ent.solid || ent.is_trigger || !ent.active {
             continue;
         }
-        let wt = xforms.get(&ent.id).copied().unwrap_or(WorldTransform {
-            pos: ent.pos,
-            yaw_deg: ent.yaw_deg,
-            scale: ent.scale,
-        });
+        let wt = xforms
+            .get(&ent.id)
+            .copied()
+            .unwrap_or_else(|| WorldTransform::from_entity(ent));
         if ent.collider_shape == "box" {
             let hx = ent.half_extents[0].max(0.15) * wt.scale;
             let hz = ent.half_extents[1].max(0.15) * wt.scale;

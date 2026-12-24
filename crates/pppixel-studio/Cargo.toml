@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 egui = "0.31"
+egui-phosphor = "0.9"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
 glam = { workspace = true }
@@ -28,6 +29,7 @@ pppixel-core = { path = "../pppixel-core" }
 pppixel-gfx = { path = "../pppixel-gfx" }
 pppixel-player = { path = "../pppixel-player" }
 pppixel-script = { path = "../pppixel-script" }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "common-controls-v6"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 wgpu = { workspace = true }

@@ -5,6 +5,8 @@ struct SceneUniforms {
     params1: vec4<f32>, // show_grid, light_count, virtual_w, virtual_h
     light_pos_rad: array<vec4<f32>, 16>,
     light_col_int: array<vec4<f32>, 16>,
+    wind_params0: vec4<f32>, // dir_x, dir_z, base_strength * scale, wave_speed
+    wind_params1: vec4<f32>, // origin_x, origin_z, gust_amp * scale, gust_freq
 };
 
 @group(0) @binding(0)
@@ -92,8 +94,15 @@ struct VoxGreedyVsIn {
 
 struct VoxInstanceIn {
     @location(3) pos_scale: vec4<f32>, // xyz = world pos, w = uniform scale
-    @location(4) yaw_flash_obj: vec4<f32>, // x = yaw_rad, y = hit_flash, z = object_id, w = emissive_override
+    @location(4) rot_quat: vec4<f32>,  // xyzw = normalized Quat(YXZ)
+    @location(5) meta_sway: vec4<f32>, // x = hit_flash, y = object_id, z = emissive_override, w = sway_strength
+    @location(6) bounds_y: vec4<f32>,  // x = model_min_y, y = model_height, z = 0, w = 0
 };
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
 
 struct VoxGreedyVsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -104,36 +113,45 @@ struct VoxGreedyVsOut {
 
 @vertex
 fn vs_gbuffer_vox(input: VoxGreedyVsIn, inst: VoxInstanceIn) -> VoxGreedyVsOut {
-    let yaw = inst.yaw_flash_obj.x;
-    let c = cos(yaw);
-    let s = sin(yaw);
+    let q = inst.rot_quat;
     let lp = input.pos * inst.pos_scale.w;
-    let world_p = vec3<f32>(
-        lp.x * c + lp.z * s + inst.pos_scale.x,
-        lp.y + inst.pos_scale.y,
-        -lp.x * s + lp.z * c + inst.pos_scale.z,
-    );
+    var world_p = quat_rotate(q, lp) + inst.pos_scale.xyz;
+
+    if (inst.meta_sway.w > 0.001) {
+        let h_ratio = clamp((input.pos.y - inst.bounds_y.x) / max(inst.bounds_y.y, 0.01), 0.0, 1.0);
+        let bend = h_ratio * h_ratio * inst.meta_sway.w;
+        let wdir = scene.wind_params0.xy;
+        let ws = max(scene.wind_params0.w, 0.25);
+        let phase = scene.params0.x - dot(inst.pos_scale.xz - scene.wind_params1.xy, wdir) / ws;
+        let gust = scene.wind_params1.z * (
+            0.65 * sin(phase * scene.wind_params1.w)
+            + 0.35 * sin(phase * scene.wind_params1.w * 1.73 + 1.7)
+        );
+        let mag = scene.wind_params0.z + gust;
+        world_p.x = world_p.x + wdir.x * mag * bend * 0.14;
+        world_p.z = world_p.z + wdir.y * mag * bend * 0.14;
+    }
 
     let local_n_idx = input.packed_meta & 0x07u;
     let ln = decode_canonical_normal(local_n_idx);
-    let wn = vec3<f32>(ln.x * c + ln.z * s, ln.y, -ln.x * s + ln.z * c);
+    let wn = quat_rotate(q, ln);
     let world_n_idx = encode_canonical_normal(wn);
 
     let mat_type = (input.packed_meta >> 3u) & 0x03u;
     var em_5b = (input.packed_meta >> 5u) & 0x1Fu;
-    if (inst.yaw_flash_obj.w > 0.5) {
+    if (inst.meta_sway.z > 0.5) {
         em_5b = max(em_5b, 28u);
     }
     let part_id = (input.packed_meta >> 10u) & 0xFFFFu;
     let layer_ground = (input.packed_meta >> 26u) & 0x01u;
 
     var flags = 0u;
-    if (inst.yaw_flash_obj.y > 0.35) {
+    if (inst.meta_sway.x > 0.35) {
         flags = flags | 0x08u;
     }
     let g_byte = (mat_type & 0x03u) | ((layer_ground & 0x01u) << 2u) | ((em_5b & 0x1Fu) << 3u);
     let a_byte = (world_n_idx & 0x07u) | ((flags & 0x1Fu) << 3u);
-    let obj_id = u32(max(inst.yaw_flash_obj.z, 0.0)) & 0xFFFFu;
+    let obj_id = u32(max(inst.meta_sway.y, 0.0)) & 0xFFFFu;
 
     var out: VoxGreedyVsOut;
     out.clip_pos = scene.view_proj * vec4<f32>(world_p, 1.0);

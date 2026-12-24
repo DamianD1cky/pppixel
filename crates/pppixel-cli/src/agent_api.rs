@@ -25,7 +25,16 @@ use crate::vox_api::{
     load_project_style, load_vox_in_project,
 };
 
-pub type SceneWorldCache = HashMap<PathBuf, (Option<SystemTime>, Option<SystemTime>, World)>;
+pub type SceneWorldCache = HashMap<
+    PathBuf,
+    (
+        Option<SystemTime>,
+        Option<SystemTime>,
+        Option<SystemTime>,
+        World,
+        Option<String>,
+    ),
+>;
 
 pub struct ExecutionContext<'a> {
     pub project_root: PathBuf,
@@ -74,6 +83,20 @@ fn parse_u64_flag(args: &[String], flag: &str) -> Result<Option<u64>, CliFailure
     }
 }
 
+fn parse_bool_flag(args: &[String], flag: &str) -> Result<Option<bool>, CliFailure> {
+    match get_flag(args, flag) {
+        Some(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Some(true)),
+            "false" | "0" | "no" | "off" => Ok(Some(false)),
+            other => Err(CliFailure::schema_error(
+                format!("Invalid boolean for {flag}: '{other}'"),
+                "Use true or false.",
+            )),
+        },
+        None => Ok(None),
+    }
+}
+
 fn style_preset_by_name(preset: &str) -> Result<StyleDna, CliFailure> {
     match preset.trim().to_ascii_lowercase().as_str() {
         "cozy-pastel" | "cozy_pastel" | "default" => Ok(StyleDna::default()),
@@ -92,9 +115,10 @@ fn parse_debug_view(s: &str) -> Result<DebugView, CliFailure> {
         "normals" => Ok(DebugView::Normals),
         "depth" => Ok(DebugView::Depth),
         "albedo" => Ok(DebugView::Albedo),
+        "wetness" => Ok(DebugView::Wetness),
         other => Err(CliFailure::schema_error(
             format!("Unknown debug view '{other}'"),
-            "Use one of: lit, normals, depth, albedo.",
+            "Use one of: lit, normals, depth, albedo, wetness.",
         )),
     }
 }
@@ -157,6 +181,7 @@ fn dispatch_inner(
         ("scene", "place") => cmd_scene_place(ctx, rest),
         ("scene", "transform") => cmd_scene_transform(ctx, rest),
         ("scene", "lighting") => cmd_scene_lighting(ctx, rest),
+        ("scene", "wind") => cmd_scene_wind(ctx, rest),
         ("scene", "validate") => cmd_scene_validate(ctx, rest),
         ("render", "capture") => cmd_render_capture(ctx, rest),
         ("sim", "verify") => cmd_sim_verify(ctx, rest),
@@ -552,6 +577,12 @@ fn cmd_scene_transform(
     if let Some(v) = parse_f32_flag(args, "--yaw")? {
         ent.yaw_deg = v;
     }
+    if let Some(v) = parse_f32_flag(args, "--pitch")? {
+        ent.pitch_deg = v;
+    }
+    if let Some(v) = parse_f32_flag(args, "--roll")? {
+        ent.roll_deg = v;
+    }
     if let Some(v) = parse_f32_flag(args, "--scale")? {
         ent.scale = v.max(0.05);
     }
@@ -559,6 +590,8 @@ fn cmd_scene_transform(
         "entity_id": ent.id,
         "pos": ent.pos,
         "yaw_deg": ent.yaw_deg,
+        "pitch_deg": ent.pitch_deg,
+        "roll_deg": ent.roll_deg,
         "scale": ent.scale
     });
 
@@ -592,6 +625,12 @@ fn cmd_scene_lighting(
     if let Some(v) = parse_f32_flag(args, "--night")? {
         world.settings.night = v.clamp(0.0, 1.0);
     }
+    if let Some(v) = parse_f32_flag(args, "--time-of-day")? {
+        world.settings.time_of_day = Some(v.clamp(0.0, 1.0));
+    }
+    if let Some(v) = parse_f32_flag(args, "--global-wetness")? {
+        world.settings.global_wetness = v.clamp(0.0, 1.0);
+    }
     if let Some(v) = parse_f32_flag(args, "--sun-azimuth")? {
         world.settings.sun_azimuth_deg = v;
     }
@@ -618,15 +657,15 @@ fn cmd_scene_lighting(
         let next_lid = world.lights.iter().map(|l| l.id).max().unwrap_or(0) + 1;
         let radius = parse_f32_flag(args, "--add-light-radius")?.unwrap_or(4.5);
         let intensity = parse_f32_flag(args, "--add-light-intensity")?.unwrap_or(1.8);
-        world.lights.push(PointLight {
-            id: next_lid,
-            name: format!("Light_{next_lid}"),
-            pos: [parts[0], parts[1], parts[2]],
-            color: [1.0, 0.72, 0.36],
+        world.lights.push(PointLight::new_omni(
+            next_lid,
+            format!("Light_{next_lid}"),
+            [parts[0], parts[1], parts[2]],
+            [1.0, 0.72, 0.36],
             radius,
             intensity,
-            flicker: 0.1,
-        });
+            0.1,
+        ));
     }
 
     let out_json = world
@@ -641,9 +680,64 @@ fn cmd_scene_lighting(
         json!({
             "scene": scene_entry.name,
             "night": world.settings.night,
+            "time_of_day": world.settings.time_of_day,
+            "global_wetness": world.settings.global_wetness,
             "sun_azimuth_deg": world.settings.sun_azimuth_deg,
             "sun_elevation_deg": world.settings.sun_elevation_deg,
             "light_count": world.lights.len()
+        }),
+    ))
+}
+
+fn cmd_scene_wind(
+    ctx: &mut ExecutionContext<'_>,
+    args: &[String],
+) -> Result<ApiEnvelope, CliFailure> {
+    let mut manifest = read_project_manifest(&ctx.project_root)?;
+    let expected_rev = parse_u64_flag(args, "--expected-revision")?;
+    if let Some(exp) = expected_rev {
+        if manifest.revision != exp {
+            return Err(CliFailure::revision_conflict(exp, manifest.revision));
+        }
+    }
+    let scene_entry = resolve_scene_entry(&manifest, get_flag(args, "--scene"))?.clone();
+    let scene_path = safe_resolve_in_project(&ctx.project_root, Path::new(&scene_entry.scene_file))?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| CliFailure::schema_error(format!("Failed to read scene: {e}"), "Check manifest."))?;
+    let mut world = World::migrate_from_json(&raw)
+        .map_err(|e| CliFailure::schema_error(e, "Fix scene JSON."))?;
+
+    if let Some(v) = parse_bool_flag(args, "--enabled")? {
+        world.spatial_field.enabled = v;
+    }
+    if let Some(v) = parse_f32_flag(args, "--strength")? {
+        world.spatial_field.strength_scale = v.clamp(0.0, 10.0);
+    }
+    if let Some(v) = parse_f32_flag(args, "--dir-x")? {
+        world.spatial_field.direction_xz[0] = v;
+    }
+    if let Some(v) = parse_f32_flag(args, "--dir-z")? {
+        world.spatial_field.direction_xz[1] = v;
+    }
+    if let Some(v) = parse_f32_flag(args, "--wave-speed")? {
+        world.spatial_field.wave_speed = v.clamp(0.0, 40.0);
+    }
+
+    let out_json = world
+        .to_persistent_json()
+        .map_err(|e| CliFailure::schema_error(e.to_string(), "Failed to serialize scene."))?;
+    atomic_write_bytes(&scene_path, out_json.as_bytes())?;
+    let new_rev = commit_project_manifest(&ctx.project_root, &mut manifest, expected_rev)?;
+
+    Ok(ApiEnvelope::ok(
+        new_rev,
+        "cpu",
+        json!({
+            "scene": scene_entry.name,
+            "enabled": world.spatial_field.enabled,
+            "strength_scale": world.spatial_field.strength_scale,
+            "direction_xz": world.spatial_field.direction_xz,
+            "wave_speed": world.spatial_field.wave_speed
         }),
     ))
 }
@@ -804,6 +898,21 @@ fn cmd_render_capture(
     let width = parse_u32_flag(args, "--width")?;
     let height = parse_u32_flag(args, "--height")?;
     let disable_gi = has_flag(args, "--disable-gi");
+    let frames = parse_u32_flag(args, "--frames")?.unwrap_or(0);
+    let seed = parse_u64_flag(args, "--seed")?.unwrap_or(1);
+    let script_override = if let Some(rel) = get_flag(args, "--script") {
+        let p = safe_resolve_in_project(&ctx.project_root, Path::new(rel))?;
+        let src = fs::read_to_string(&p).map_err(|e| {
+            CliFailure::asset_error(
+                format!("Failed to read capture script '{}': {e}", p.display()),
+                "Verify the --script path.",
+            )
+            .with_revision(manifest.revision)
+        })?;
+        Some(src)
+    } else {
+        None
+    };
 
     let (target_label, standalone_world) = if let Some(vox_rel) = get_flag(args, "--vox") {
         let style = load_project_style(&ctx.project_root, &manifest.style_dna)?;
@@ -841,24 +950,24 @@ fn cmd_render_capture(
             ent.pos[1] = 0.0;
         }
         if mode != CaptureMode::Guide {
-            studio.lights.push(PointLight {
-                id: 1,
-                name: "studio_key".to_string(),
-                pos: [5.0 + max_dim * 1.4, (wy + 1.2).max(1.8), 5.0 + max_dim * 1.4],
-                color: [1.0, 0.96, 0.90],
-                radius: (max_dim * 4.5).max(6.0),
-                intensity: 1.65,
-                flicker: 0.0,
-            });
-            studio.lights.push(PointLight {
-                id: 2,
-                name: "studio_fill".to_string(),
-                pos: [5.0 - max_dim * 1.4, (wy * 0.7 + 0.8).max(1.2), 5.0 - max_dim * 1.1],
-                color: [0.76, 0.86, 1.0],
-                radius: (max_dim * 4.0).max(5.5),
-                intensity: 0.85,
-                flicker: 0.0,
-            });
+            studio.lights.push(PointLight::new_omni(
+                1,
+                "studio_key",
+                [5.0 + max_dim * 1.4, (wy + 1.2).max(1.8), 5.0 + max_dim * 1.4],
+                [1.0, 0.96, 0.90],
+                (max_dim * 4.5).max(6.0),
+                1.65,
+                0.0,
+            ));
+            studio.lights.push(PointLight::new_omni(
+                2,
+                "studio_fill",
+                [5.0 - max_dim * 1.4, (wy * 0.7 + 0.8).max(1.2), 5.0 - max_dim * 1.1],
+                [0.76, 0.86, 1.0],
+                (max_dim * 4.0).max(5.5),
+                0.85,
+                0.0,
+            ));
         }
         (format!("vox:{vox_rel}"), Some(studio))
     } else {
@@ -869,34 +978,53 @@ fn cmd_render_capture(
         let style_mtime = safe_resolve_in_project(&ctx.project_root, Path::new(&manifest.style_dna))
             .ok()
             .and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+        let script_mtime = if !scene_entry.script_file.trim().is_empty() {
+            safe_resolve_in_project(&ctx.project_root, Path::new(&scene_entry.script_file))
+                .ok()
+                .and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+        } else {
+            None
+        };
         let cached_hit = ctx
             .scene_cache
             .get(&scene_path)
-            .is_some_and(|(sm, stm, _)| *sm == scene_mtime && *stm == style_mtime);
+            .is_some_and(|(sm, stm, scm, _, _)| {
+                *sm == scene_mtime && *stm == style_mtime && *scm == script_mtime
+            });
         if !cached_hit {
             let loaded = load_world_from_source(&scene_path, None).map_err(|e| {
                 CliFailure::asset_error(e, "Verify scene file and assets.")
                     .with_revision(manifest.revision)
             })?;
-            ctx.scene_cache
-                .insert(scene_path.clone(), (scene_mtime, style_mtime, loaded.world));
+            ctx.scene_cache.insert(
+                scene_path.clone(),
+                (
+                    scene_mtime,
+                    style_mtime,
+                    script_mtime,
+                    loaded.world,
+                    loaded.script_source,
+                ),
+            );
         }
         (scene_entry.name.clone(), None)
     };
 
-    let cached_world_ref = if standalone_world.is_none() {
+    let (cached_world_ref, cached_script_source) = if standalone_world.is_none() {
         let scene_entry = resolve_scene_entry(&manifest, get_flag(args, "--scene"))?;
         let scene_path =
             safe_resolve_in_project(&ctx.project_root, Path::new(&scene_entry.scene_file))?;
-        Some(&ctx.scene_cache.get(&scene_path).unwrap().2)
+        let entry = ctx.scene_cache.get(&scene_path).unwrap();
+        (Some(&entry.3), entry.4.clone())
     } else {
-        None
+        (None, None)
     };
     let world_ref: &World = match (&standalone_world, cached_world_ref) {
         (Some(w), _) => w,
         (None, Some(w)) => w,
         (None, None) => unreachable!(),
     };
+    let script_source = script_override.or(cached_script_source);
 
     if ctx.renderer.is_none() {
         *ctx.renderer = Some(HeadlessRenderer::new()?);
@@ -910,6 +1038,9 @@ fn cmd_render_capture(
             width,
             height,
             disable_gi,
+            frames,
+            seed,
+            script_source,
         },
     )?;
 
@@ -926,6 +1057,8 @@ fn cmd_render_capture(
             "out_path": out_path.display().to_string(),
             "width": capture.width,
             "height": capture.height,
+            "frames": frames,
+            "seed": seed,
             "png_bytes": capture.png_bytes.len(),
             "pixel_sha256": capture.pixel_sha256,
             "draw_calls": capture.draw_calls,
