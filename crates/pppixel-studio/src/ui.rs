@@ -8,6 +8,7 @@ use crate::session::{LogLevel, SceneCommand, StudioSession};
 #[derive(Debug, Default)]
 pub struct UiFrameResult {
     pub viewport_size: Option<[u32; 2]>,
+    pub viewport_rect_phys: Option<[f32; 4]>,
     pub picked_viewport_uv: Option<[f32; 2]>,
     pub request_save: bool,
     pub request_export: bool,
@@ -259,64 +260,112 @@ pub fn draw_studio_ui(
                     ui.separator();
                     ui.label("Collider");
                     let cur_col = p.collider;
-                    let mut next_col = cur_col;
+                    let mut type_switched_col: Option<Collider2D> = None;
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_label(matches!(cur_col, Collider2D::None), "None")
                             .clicked()
                         {
-                            next_col = Collider2D::None;
+                            type_switched_col = Some(Collider2D::None);
                         }
                         if ui
                             .selectable_label(matches!(cur_col, Collider2D::Circle { .. }), "Circle")
                             .clicked()
                         {
-                            next_col = Collider2D::Circle { radius: 0.45 };
+                            type_switched_col = Some(Collider2D::Circle { radius: 0.45 });
                         }
                         if ui
                             .selectable_label(matches!(cur_col, Collider2D::Aabb { .. }), "AABB")
                             .clicked()
                         {
-                            next_col = Collider2D::Aabb {
+                            type_switched_col = Some(Collider2D::Aabb {
                                 half_extents: [0.6, 0.45],
-                            };
+                            });
                         }
                     });
+                    if let Some(new_col) = type_switched_col {
+                        session.collider_drag_origin = None;
+                        if new_col != cur_col {
+                            session.apply_command(SceneCommand::SetCollider {
+                                stable_id: sid,
+                                before: cur_col,
+                                after: new_col,
+                            });
+                        }
+                    }
+                    let mut next_col = session
+                        .engine
+                        .scene
+                        .placements
+                        .get(&sid)
+                        .map(|pl| pl.collider)
+                        .unwrap_or(cur_col);
+                    let mut col_changed = false;
+                    let mut col_drag_started = false;
+                    let mut col_drag_stopped = false;
                     match &mut next_col {
                         Collider2D::Circle { radius } => {
                             ui.horizontal(|ui| {
                                 ui.label("Radius");
-                                ui.add(
+                                let r = ui.add(
                                     egui::DragValue::new(radius)
                                         .speed(0.02)
                                         .range(0.05..=8.0),
                                 );
+                                col_changed |= r.changed();
+                                col_drag_started |= r.drag_started();
+                                col_drag_stopped |= r.drag_stopped() || r.lost_focus();
                             });
                         }
                         Collider2D::Aabb { half_extents } => {
                             ui.horizontal(|ui| {
                                 ui.label("HalfW");
-                                ui.add(
+                                let rw = ui.add(
                                     egui::DragValue::new(&mut half_extents[0])
                                         .speed(0.02)
                                         .range(0.05..=12.0),
                                 );
                                 ui.label("HalfH");
-                                ui.add(
+                                let rh = ui.add(
                                     egui::DragValue::new(&mut half_extents[1])
                                         .speed(0.02)
                                         .range(0.05..=12.0),
                                 );
+                                for r in [&rw, &rh] {
+                                    col_changed |= r.changed();
+                                    col_drag_started |= r.drag_started();
+                                    col_drag_stopped |= r.drag_stopped() || r.lost_focus();
+                                }
                             });
                         }
                         Collider2D::None => {}
                     }
-                    if next_col != cur_col {
-                        session.apply_command(SceneCommand::SetCollider {
-                            stable_id: sid,
-                            before: cur_col,
-                            after: next_col,
-                        });
+                    if col_drag_started && session.collider_drag_origin.is_none() {
+                        session.collider_drag_origin = Some((sid, cur_col));
+                    }
+                    if col_changed {
+                        if session.collider_drag_origin.is_none() {
+                            session.collider_drag_origin = Some((sid, cur_col));
+                        }
+                        if let Some(pl) = session.engine.scene.placements.get_mut(&sid) {
+                            pl.collider = next_col;
+                        }
+                        if let Some(&eid) = session.engine.sim.stable_index.get(&sid) {
+                            if let Some(ent) = session.engine.sim.entities.get_mut(eid) {
+                                ent.collider = next_col;
+                            }
+                        }
+                    }
+                    if col_drag_stopped {
+                        if let Some((orig_sid, start_col)) = session.collider_drag_origin.take() {
+                            if orig_sid == sid && start_col != next_col {
+                                session.apply_command(SceneCommand::SetCollider {
+                                    stable_id: sid,
+                                    before: start_col,
+                                    after: next_col,
+                                });
+                            }
+                        }
                     }
                     if ui.button("Delete Entity").clicked() {
                         session.apply_command(SceneCommand::RemoveEntity {
@@ -369,9 +418,15 @@ pub fn draw_studio_ui(
         ))
         .sense(egui::Sense::click());
         let resp = ui.add(img);
+        let ppp = ctx.pixels_per_point().max(1.0);
+        result.viewport_rect_phys = Some([
+            resp.rect.left() * ppp,
+            resp.rect.top() * ppp,
+            (resp.rect.width() * ppp).max(1.0),
+            (resp.rect.height() * ppp).max(1.0),
+        ]);
         if session.show_colliders {
             let painter = ui.painter_at(resp.rect);
-            let ppp = ctx.pixels_per_point().max(1.0);
             let scale_x = resp.rect.width() / (viewport_tex_size[0].max(1) as f32 / ppp);
             let scale_y = resp.rect.height() / (viewport_tex_size[1].max(1) as f32 / ppp);
             let to_screen = |world_pos: WorldPos25D| -> egui::Pos2 {

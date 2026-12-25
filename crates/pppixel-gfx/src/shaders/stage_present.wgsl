@@ -3,6 +3,8 @@ struct PresentUniforms {
     present_rect: vec4<f32>,
     // x = scale (integer), y = offset_x_phys, z = offset_y_phys, w = debug_mode
     scale_offset_mode: vec4<f32>,
+    // x = filter_mode (0 = Nearest, 1 = SharpSubpixelSeam), yzw = reserved
+    filter_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_present: PresentUniforms;
@@ -53,6 +55,7 @@ fn fs_present(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4<f32> 
     let off_x = u_present.scale_offset_mode.y;
     let off_y = u_present.scale_offset_mode.z;
     let mode = u32(round(u_present.scale_offset_mode.w));
+    let filter_mode = u32(round(u_present.filter_params.x));
 
     // Exact SubpixelPresent inverse mapping into the (W_vis + 2) x (H_vis + 2) overscan stage.
     let stage_x = floor((px.x - rx - off_x) / scale) + 1.0;
@@ -61,6 +64,20 @@ fn fs_present(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4<f32> 
     let sp = clamp(vec2<i32>(i32(stage_x), i32(stage_y)), vec2<i32>(0), dims - vec2<i32>(1));
 
     if (mode == 0u) {
+        if (filter_mode == 1u && scale > 1.001) {
+            // Sharp 1-physical-pixel seam blend: 100% crisp nearest inside texels, smooth subpixel glide across seams.
+            let pos = (clip_pos.xy - vec2<f32>(rx + off_x, ry + off_y)) / scale + vec2<f32>(1.0);
+            let seam = floor(pos + vec2<f32>(0.5));
+            let t = clamp((pos - seam) * scale, vec2<f32>(-0.5), vec2<f32>(0.5)) + vec2<f32>(0.5);
+            let max_c = dims - vec2<i32>(1);
+            let i1 = clamp(vec2<i32>(seam), vec2<i32>(0), max_c);
+            let i0 = clamp(i1 - vec2<i32>(1), vec2<i32>(0), max_c);
+            let c00 = textureLoad(tex_stage_final, vec2<i32>(i0.x, i0.y), 0);
+            let c10 = textureLoad(tex_stage_final, vec2<i32>(i1.x, i0.y), 0);
+            let c01 = textureLoad(tex_stage_final, vec2<i32>(i0.x, i1.y), 0);
+            let c11 = textureLoad(tex_stage_final, vec2<i32>(i1.x, i1.y), 0);
+            return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+        }
         return textureLoad(tex_stage_final, sp, 0);
     } else if (mode == 1u) {
         return textureLoad(tex_albedo, sp, 0);
@@ -72,7 +89,7 @@ fn fs_present(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4<f32> 
         return vec4<f32>(h, h, h, 1.0);
     } else if (mode == 4u) {
         let packed = textureLoad(tex_entity_id, sp, 0).x;
-        let layer = (packed >> 24u) & 255u;
+        let layer = (packed >> 24u) & 127u;
         if (layer == 2u) {
             return vec4<f32>(0.96, 0.45, 0.12, 1.0);
         } else if (layer == 1u) {

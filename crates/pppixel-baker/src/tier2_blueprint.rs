@@ -9,6 +9,17 @@ use serde::{Deserialize, Serialize};
 use crate::tier0_png::compute_normals_from_height;
 use crate::RawSurface25D;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandSurfaceProfile {
+    #[default]
+    Auto,
+    VerticalWall,
+    SlopedRoof,
+    DomeCanopy,
+    FlatTop,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElevationBand {
     pub name: String,
@@ -23,6 +34,8 @@ pub struct ElevationBand {
     pub material_id: u8,
     pub semantic_group: SemanticGroup,
     pub is_canopy: bool,
+    #[serde(default)]
+    pub surface_profile: BandSurfaceProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +156,7 @@ pub fn bake_tier2_blueprint(
     let mut body_mat = vec![0u8; total];
     let mut body_group = vec![SemanticGroup::Default; total];
     let mut body_solid = vec![false; total];
+    let mut body_profile_normal: Vec<Option<[u8; 2]>> = vec![None; total];
 
     let mut has_canopy = false;
     let mut canopy_albedo = vec![[0u8; 4]; total];
@@ -150,6 +164,7 @@ pub fn bake_tier2_blueprint(
     let mut canopy_mat = vec![0u8; total];
     let mut canopy_group = vec![SemanticGroup::Default; total];
     let mut canopy_solid = vec![false; total];
+    let mut canopy_profile_normal: Vec<Option<[u8; 2]>> = vec![None; total];
 
     // Populate macro height & semantic channels strictly from Blueprint bands.
     for band in &bp.bands {
@@ -169,6 +184,7 @@ pub fn bake_tier2_blueprint(
                 }
                 let clamped_rgb = clamp_albedo_dynamic_range([raw_px[0], raw_px[1], raw_px[2]]);
                 let px = [clamped_rgb[0], clamped_rgb[1], clamped_rgb[2], 255];
+                let profile_n = compute_band_profile_normal(band, x, y);
 
                 if band.is_canopy {
                     if h_val >= canopy_height[idx] {
@@ -178,6 +194,7 @@ pub fn bake_tier2_blueprint(
                         canopy_mat[idx] = band.material_id;
                         canopy_group[idx] = band.semantic_group;
                         canopy_solid[idx] = true;
+                        canopy_profile_normal[idx] = profile_n;
                     }
                 } else if h_val >= body_height[idx] {
                     body_albedo[idx] = px;
@@ -185,12 +202,18 @@ pub fn bake_tier2_blueprint(
                     body_mat[idx] = band.material_id;
                     body_group[idx] = band.semantic_group;
                     body_solid[idx] = true;
+                    body_profile_normal[idx] = profile_n;
                 }
             }
         }
     }
 
-    let body_macro_n = compute_normals_from_height(w, h, &body_height, &body_solid, 2.6);
+    let mut body_macro_n = compute_normals_from_height(w, h, &body_height, &body_solid, 2.6);
+    for (dst, authored) in body_macro_n.iter_mut().zip(body_profile_normal.iter()) {
+        if let Some(enc) = *authored {
+            *dst = enc;
+        }
+    }
     let body_normal = blend_micro_relief_normals(w, h, &body_albedo, &body_solid, &body_macro_n, 0.16);
 
     let body = RawSurface25D {
@@ -207,7 +230,12 @@ pub fn bake_tier2_blueprint(
     };
 
     let canopy = if has_canopy {
-        let c_macro_n = compute_normals_from_height(w, h, &canopy_height, &canopy_solid, 2.6);
+        let mut c_macro_n = compute_normals_from_height(w, h, &canopy_height, &canopy_solid, 2.6);
+        for (dst, authored) in c_macro_n.iter_mut().zip(canopy_profile_normal.iter()) {
+            if let Some(enc) = *authored {
+                *dst = enc;
+            }
+        }
         let c_normal =
             blend_micro_relief_normals(w, h, &canopy_albedo, &canopy_solid, &c_macro_n, 0.16);
         Some(RawSurface25D {
@@ -227,6 +255,57 @@ pub fn bake_tier2_blueprint(
     };
 
     Ok((body, canopy))
+}
+
+fn compute_band_profile_normal(band: &ElevationBand, x: u32, y: u32) -> Option<[u8; 2]> {
+    let span_x = band.width.saturating_sub(1).max(1) as f32;
+    let span_y = band.height.saturating_sub(1).max(1) as f32;
+    let u = (((x.saturating_sub(band.x)) as f32) / span_x).clamp(0.0, 1.0) * 2.0 - 1.0;
+    let v = (((y.saturating_sub(band.y)) as f32) / span_y).clamp(0.0, 1.0) * 2.0 - 1.0;
+
+    let normal = match band.surface_profile {
+        BandSurfaceProfile::Auto => return None,
+        BandSurfaceProfile::VerticalWall => {
+            let nx = if u.abs() > 0.84 {
+                u.signum() * ((u.abs() - 0.84) / 0.16) * 0.34
+            } else {
+                u * 0.08
+            };
+            Vec3::new(nx, 0.82, 0.56).normalize_or_zero()
+        }
+        BandSurfaceProfile::SlopedRoof => {
+            let nx = if u.abs() > 0.72 {
+                u.signum() * ((u.abs() - 0.72) / 0.28) * 0.50
+            } else {
+                u * 0.14
+            };
+            let ny = 0.34 + (v * 0.5 + 0.5) * 0.24;
+            let nz = (1.0 - (nx * nx + ny * ny).min(0.82)).sqrt();
+            Vec3::new(nx, ny, nz).normalize_or_zero()
+        }
+        BandSurfaceProfile::DomeCanopy => {
+            let nx = u * 0.72;
+            let ny = v * 0.64 + 0.16;
+            let nz = (1.0 - (nx * nx + ny * ny).min(0.86)).sqrt();
+            Vec3::new(nx, ny, nz).normalize_or_zero()
+        }
+        BandSurfaceProfile::FlatTop => {
+            let bx = if u.abs() > 0.88 {
+                u.signum() * ((u.abs() - 0.88) / 0.12) * 0.28
+            } else {
+                0.0
+            };
+            let by = if v.abs() > 0.88 {
+                v.signum() * ((v.abs() - 0.88) / 0.12) * 0.28
+            } else {
+                0.0
+            };
+            let bz = (1.0 - (bx * bx + by * by).min(0.5)).sqrt();
+            Vec3::new(bx, by, bz).normalize_or_zero()
+        }
+    };
+
+    Some(encode_oct_normal_rg8(normal))
 }
 
 /// Clamps albedo luminance into `[0.06, 0.92]` to avoid pitch-black crushed shadows or clipped white
@@ -274,4 +353,60 @@ fn blend_micro_relief_normals(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn band_surface_profiles_produce_distinct_3_4_normals() {
+        let bp = Blueprint25D {
+            key: "profile_test".into(),
+            canvas_width: 24,
+            canvas_height: 36,
+            pivot_px: [12.0, 35.0],
+            height_scale: 2.0,
+            footprint_collider: Collider2D::Aabb {
+                half_extents: [0.5, 0.5],
+            },
+            sockets: vec![],
+            bands: vec![
+                ElevationBand {
+                    name: "wall".into(),
+                    x: 2,
+                    y: 18,
+                    width: 20,
+                    height: 16,
+                    base_h: 20,
+                    top_h: 120,
+                    material_id: 2,
+                    semantic_group: SemanticGroup::Stone,
+                    is_canopy: false,
+                    surface_profile: BandSurfaceProfile::VerticalWall,
+                },
+                ElevationBand {
+                    name: "roof".into(),
+                    x: 2,
+                    y: 2,
+                    width: 20,
+                    height: 16,
+                    base_h: 120,
+                    top_h: 240,
+                    material_id: 1,
+                    semantic_group: SemanticGroup::Wood,
+                    is_canopy: true,
+                    surface_profile: BandSurfaceProfile::SlopedRoof,
+                },
+            ],
+        };
+        let img = RgbaImage::from_pixel(24, 36, Rgba([140, 120, 100, 255]));
+        let (body, canopy) = bake_tier2_blueprint(&bp, &img, 128).unwrap();
+        let canopy = canopy.expect("canopy surface");
+        let wall_n = decode_oct_normal_rg8(body.normal_rg[26 * 24 + 12]);
+        let roof_n = decode_oct_normal_rg8(canopy.normal_rg[10 * 24 + 12]);
+        assert!(wall_n.y > 0.72, "vertical wall should face South (+Y), got {wall_n:?}");
+        assert!(roof_n.z > 0.75, "sloped roof should tilt upward (+Z), got {roof_n:?}");
+        assert!(wall_n.y > roof_n.y + 0.2, "wall must face more South than roof");
+    }
 }

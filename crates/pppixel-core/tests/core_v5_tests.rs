@@ -710,3 +710,41 @@ fn round2_review_regressions_core_hardening() {
     assert!(find_path_25d(&sym_map, (-1, 0), (0, 0), 0.5, None, None, 64).is_none());
     assert!(find_path_25d(&sym_map, (i32::MAX, 0), (0, 0), 0.5, None, None, 64).is_none());
 }
+
+#[test]
+fn perspective_hd2d_projection_and_ground_raycast_roundtrip() {
+    let cfg = Camera25DConfig {
+        virtual_width: 640,
+        virtual_height: 360,
+        pixels_per_unit: 32.0,
+        foreshorten_y: 0.75,
+        height_scale_y: 1.0,
+        projection: pppixel_core::CameraProjection::PerspectiveHd2D,
+        fov_y_deg: 36.0,
+        pitch_deg: 44.0,
+        yaw_deg: -18.0,
+        cam_distance: 18.0,
+        target_z: 1.0,
+    };
+    cfg.validate().expect("valid perspective camera config");
+    let vp = ViewportTransform::new(cfg, Vec2::new(11.0, 8.0), 1280, 720);
+    assert!(vp.is_perspective_hd2d());
+
+    for sample in [
+        WorldPos25D::new(11.0, 8.0, 0.25),
+        WorldPos25D::new(8.5, 6.2, 1.55),
+        WorldPos25D::new(14.3, 10.4, 0.25),
+    ] {
+        let stage_px = vp.world_to_stage_px(sample);
+        let unproj = vp.stage_px_to_world_at_z(stage_px, sample.z);
+        assert!(
+            (unproj.x - sample.x).abs() < 1e-3 && (unproj.y - sample.y).abs() < 1e-3,
+            "roundtrip mismatch for {sample:?}: got {unproj:?}"
+        );
+    }
+
+    // Perspective parallax check: higher elevation at same (x, y) shifts upward on screen (-stage_y).
+    let ground = vp.world_to_stage_px(WorldPos25D::new(11.0, 8.0, 0.0));
+    let roof = vp.world_to_stage_px(WorldPos25D::new(11.0, 8.0, 3.5));
+    assert!(roof.y < ground.y - 20.0, "higher Z must project higher on screen");
+}

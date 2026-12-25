@@ -4,15 +4,21 @@ pub const LAYER_TAG_GROUND: u8 = 0;
 pub const LAYER_TAG_BODY: u8 = 1;
 pub const LAYER_TAG_CANOPY: u8 = 2;
 pub const LAYER_TAG_DECAL: u8 = 3;
+pub const ENTITY_FLAG_SEMANTIC_OUTLINE: u32 = 1 << 31;
 
 #[inline]
 pub fn pack_entity_id(layer_tag: u8, stable_id: u32) -> u32 {
-    ((layer_tag as u32) << 24) | (stable_id & 0x00FF_FFFF)
+    (((layer_tag & 0x7F) as u32) << 24) | (stable_id & 0x00FF_FFFF)
+}
+
+#[inline]
+pub fn with_semantic_outline(packed: u32) -> u32 {
+    packed | ENTITY_FLAG_SEMANTIC_OUTLINE
 }
 
 #[inline]
 pub fn unpack_entity_id(packed: u32) -> (u8, u32) {
-    ((packed >> 24) as u8, packed & 0x00FF_FFFF)
+    (((packed >> 24) as u8) & 0x7F, packed & 0x00FF_FFFF)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

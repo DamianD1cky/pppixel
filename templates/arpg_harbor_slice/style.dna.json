@@ -27,24 +27,24 @@
   },
   "dusk": {
     "sun_dir": [
-      0.64,
-      -0.42,
-      0.64
+      -0.62,
+      -0.32,
+      0.71
     ],
     "sun_color": [
       1.0,
-      0.64,
-      0.38
+      0.66,
+      0.36
     ],
-    "sun_intensity": 1.15,
+    "sun_intensity": 1.18,
     "ambient_color": [
-      0.34,
+      0.3,
       0.38,
-      0.6
+      0.62
     ],
-    "ambient_intensity": 0.36,
+    "ambient_intensity": 0.4,
     "shadow_tint": [
-      0.16,
+      0.12,
       0.16,
       0.32
     ]
@@ -91,14 +91,14 @@
     "2": {
       "name": "stone",
       "roughness": 0.88,
-      "specular_strength": 0.12,
+      "specular_strength": 0.14,
       "posterize_steps": 0,
       "rim_strength": 0.22
     },
     "3": {
       "name": "metal",
       "roughness": 0.28,
-      "specular_strength": 0.72,
+      "specular_strength": 0.78,
       "posterize_steps": 0,
       "rim_strength": 0.55
     },
@@ -107,7 +107,7 @@
       "roughness": 0.72,
       "specular_strength": 0.18,
       "posterize_steps": 0,
-      "rim_strength": 0.36
+      "rim_strength": 0.42
     }
   },
   "vram_budget_mib": 512

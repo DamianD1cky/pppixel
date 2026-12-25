@@ -319,11 +319,16 @@ pub async fn create_headless_device() -> EngineResult<(wgpu::Device, wgpu::Queue
 
 #[cfg(feature = "shader-validation")]
 pub fn validate_all_wgsl_shaders() -> EngineResult<()> {
-    const SHADERS: [(&str, &str); 8] = [
+    const SHADERS: [(&str, &str); 13] = [
         ("relief_gbuffer.wgsl", include_str!("shaders/relief_gbuffer.wgsl")),
         ("canopy_reveal.wgsl", include_str!("shaders/canopy_reveal.wgsl")),
         ("lighting_25d.wgsl", include_str!("shaders/lighting_25d.wgsl")),
         ("water_ssr.wgsl", include_str!("shaders/water_ssr.wgsl")),
+        ("hd2d_shadow.wgsl", include_str!("shaders/hd2d_shadow.wgsl")),
+        ("hd2d_gbuffer.wgsl", include_str!("shaders/hd2d_gbuffer.wgsl")),
+        ("hd2d_resolve.wgsl", include_str!("shaders/hd2d_resolve.wgsl")),
+        ("hd2d_lighting.wgsl", include_str!("shaders/hd2d_lighting.wgsl")),
+        ("hd2d_water_post.wgsl", include_str!("shaders/hd2d_water_post.wgsl")),
         ("particles_sim.wgsl", include_str!("particles_sim.wgsl")),
         ("particles_render.wgsl", include_str!("particles_render.wgsl")),
         ("stage_present.wgsl", include_str!("shaders/stage_present.wgsl")),

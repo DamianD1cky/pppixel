@@ -10,7 +10,8 @@ struct GpuParticle25D {
 struct ParticleRenderUniforms {
     cam0: vec4<f32>,       // x = virt_w, y = virt_h, z = cam_snap_x, w = cam_snap_y
     cam1: vec4<f32>,       // x = ppu, y = foreshorten_y, z = height_scale_y, w = stage_w
-    stage_h_pad: vec4<f32>, // x = stage_h
+    stage_h_pad: vec4<f32>, // x = stage_h, y = is_persp
+    view_proj: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_ren: ParticleRenderUniforms;
@@ -49,11 +50,27 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let h_scale = u_ren.cam1.z;
     let stage_w = u_ren.cam1.w;
     let stage_h = u_ren.stage_h_pad.x;
+    let is_persp = u_ren.stage_h_pad.y > 0.5;
 
-    let wx = p.pos_age.x * ppu;
-    let wy = (p.pos_age.y * foreshorten - p.pos_age.z * h_scale) * ppu;
-    let base_x = floor(wx - u_ren.cam0.z + half_w);
-    let base_y = floor(wy - u_ren.cam0.w + half_h);
+    var base_x = 0.0;
+    var base_y = 0.0;
+    if (is_persp) {
+        let clip_p = u_ren.view_proj * vec4<f32>(p.pos_age.x, p.pos_age.z, p.pos_age.y, 1.0);
+        if (clip_p.w <= 0.1) {
+            out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+            out.color = vec4<f32>(0.0);
+            out.world_z = 0.0;
+            return out;
+        }
+        let ndc = clip_p.xyz / clip_p.w;
+        base_x = floor((ndc.x * 0.5 + 0.5) * stage_w);
+        base_y = floor((0.5 - ndc.y * 0.5) * stage_h);
+    } else {
+        let wx = p.pos_age.x * ppu;
+        let wy = (p.pos_age.y * foreshorten - p.pos_age.z * h_scale) * ppu;
+        base_x = floor(wx - u_ren.cam0.z + half_w);
+        base_y = floor(wy - u_ren.cam0.w + half_h);
+    }
     let sz = max(p.props.x, 1.0);
     let c = corners[vid];
     let sx = base_x + c.x * sz;

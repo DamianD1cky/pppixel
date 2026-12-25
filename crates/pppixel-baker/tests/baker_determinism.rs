@@ -196,6 +196,7 @@ fn build_harbor_tavern_tier2() -> (Blueprint25D, RgbaImage) {
                 material_id: 2,
                 semantic_group: SemanticGroup::Stone,
                 is_canopy: false,
+                surface_profile: Default::default(),
             },
             ElevationBand {
                 name: "timber_upper".to_string(),
@@ -208,6 +209,7 @@ fn build_harbor_tavern_tier2() -> (Blueprint25D, RgbaImage) {
                 material_id: 1,
                 semantic_group: SemanticGroup::Wood,
                 is_canopy: false,
+                surface_profile: Default::default(),
             },
             // Overhanging sloped roof eaves (`canopy` — triggers dither reveal when hero walks behind)
             ElevationBand {
@@ -221,6 +223,7 @@ fn build_harbor_tavern_tier2() -> (Blueprint25D, RgbaImage) {
                 material_id: 1,
                 semantic_group: SemanticGroup::Wood,
                 is_canopy: true,
+                surface_profile: Default::default(),
             },
         ],
     };
@@ -1100,6 +1103,7 @@ fn round2_review_regressions_baker_hardening() {
             is_canopy: false,
             semantic_group: SemanticGroup::Stone,
             material_id: 1,
+            surface_profile: Default::default(),
         }],
         sockets: vec![],
     };

@@ -39,7 +39,7 @@ fn quantize_ndl(ndl: f32, steps: f32) -> f32 {
     return ndl;
 }
 
-// --- Sub-pass 3A: Fullscreen Sun + Ambient + 16-step Heightfield Shadow Raymarch ---
+// --- Sub-pass 3A: Fullscreen Sun + Ambient + 24-step Heightfield Shadow Raymarch + Contact AO ---
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -86,7 +86,7 @@ fn fs_sun(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let foreshorten = u_light.stage_size_ppu_foreshorten.w;
     let h_scale_y = u_light.sun_color_hscale.w;
 
-    // 16-step fixed-stride heightfield shadow raymarch in stage pixel space.
+    // 24-step fixed-stride heightfield shadow raymarch in stage pixel space.
     var shadow_vis = 1.0;
     let horiz_len = max(length(sun_dir.xy), 0.05);
     let step_px = vec2<f32>(
@@ -96,7 +96,7 @@ fn fs_sun(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let step_world_xy = 2.25 / max(ppu, 1.0);
     let dz_per_step = (sun_dir.z / horiz_len) * step_world_xy * max(h_scale_y, 0.25) * 3.2;
 
-    for (var s = 1; s <= 16; s = s + 1) {
+    for (var s = 1; s <= 24; s = s + 1) {
         let sp = vec2<i32>(round(vec2<f32>(px) + step_px * f32(s)));
         if (sp.x < 0 || sp.y < 0 || sp.x >= i32(dims.x) || sp.y >= i32(dims.y)) {
             break;
@@ -104,12 +104,31 @@ fn fs_sun(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4<f32> {
         let sample_h = textureLoad(tex_world_height, sp, 0).x;
         let ray_h = world_h + dz_per_step * f32(s);
         let diff = sample_h - ray_h;
-        if (diff > 0.08) {
-            let penumbra = clamp(1.0 - diff * 0.85, 0.18, 0.85);
-            let dist_soft = mix(0.28, 0.62, f32(s) / 16.0);
-            shadow_vis = min(shadow_vis, max(penumbra * dist_soft, 0.18));
+        if (diff > 0.06) {
+            let penumbra = clamp(1.0 - diff * 0.90, 0.16, 0.84);
+            let dist_soft = mix(0.24, 0.58, f32(s) / 24.0);
+            shadow_vis = min(shadow_vis, max(penumbra * dist_soft, 0.16));
         }
     }
+
+    // Height-buffer Contact AO: darkens wall-base creases, stair risers, and roof-eave transitions.
+    var ao_offsets = array<vec2<i32>, 8>(
+        vec2<i32>(-2, 0), vec2<i32>(2, 0), vec2<i32>(0, -2), vec2<i32>(0, 2),
+        vec2<i32>(-3, -2), vec2<i32>(3, -2), vec2<i32>(-3, 2), vec2<i32>(3, 2),
+    );
+    var ao_acc = 0.0;
+    let max_coord = vec2<i32>(dims) - vec2<i32>(1);
+    for (var k = 0; k < 8; k = k + 1) {
+        let np = clamp(px + ao_offsets[k], vec2<i32>(0), max_coord);
+        let nh = textureLoad(tex_world_height, np, 0).x;
+        if (nh > -3.5) {
+            let dh = nh - world_h;
+            if (dh > 0.08) {
+                ao_acc += clamp((dh - 0.08) * 1.15, 0.0, 1.0);
+            }
+        }
+    }
+    let contact_ao = clamp(1.0 - (ao_acc / 8.0) * 0.42, 0.62, 1.0);
 
     var ndl = max(dot(normal, sun_dir), 0.0);
     ndl = quantize_ndl(ndl, posterize_steps);
@@ -117,13 +136,14 @@ fn fs_sun(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let view_dir = normalize(vec3<f32>(0.0, 0.35, 0.93));
     let half_vec = normalize(sun_dir + view_dir);
     let shininess = mix(48.0, 4.0, roughness);
-    let spec = pow(max(dot(normal, half_vec), 0.0), shininess) * spec_strength * shadow_vis;
+    let spec = pow(max(dot(normal, half_vec), 0.0), shininess) * spec_strength * shadow_vis * contact_ao;
 
     let rim = pow(1.0 - max(dot(normal, view_dir), 0.0), 2.5) * rim_strength * (0.35 + 0.65 * shadow_vis);
 
     let ambient_base = u_light.ambient_color_intensity.rgb * u_light.ambient_color_intensity.w;
-    let ambient_tinted = mix(u_light.shadow_tint_pad.rgb, ambient_base, shadow_vis);
-    let direct_term = sun_color * (sun_intensity * ndl * shadow_vis);
+    let hemi = mix(0.84, 1.08, clamp(normal.z * 0.5 + 0.5, 0.0, 1.0));
+    let ambient_tinted = mix(u_light.shadow_tint_pad.rgb, ambient_base, shadow_vis) * contact_ao * hemi;
+    let direct_term = sun_color * (sun_intensity * ndl * shadow_vis * mix(0.76, 1.0, contact_ao));
 
     var lit = albedo * (ambient_tinted + direct_term) + sun_color * (spec + rim * 0.35);
 

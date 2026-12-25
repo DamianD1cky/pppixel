@@ -1,73 +1,97 @@
 {
   "key": "harbor_tavern",
-  "canvas_width": 96,
-  "canvas_height": 88,
+  "canvas_width": 128,
+  "canvas_height": 112,
   "pivot_px": [
-    48.0,
-    84.0
+    64.0,
+    108.0
   ],
-  "height_scale": 2.4,
+  "height_scale": 3.4,
   "footprint_collider": {
     "shape": "aabb",
     "half_extents": [
-      1.45,
-      0.65
+      1.85,
+      0.72
     ]
   },
   "sockets": [
     {
       "name": "lantern_left",
       "offset_px": [
-        -28.0,
-        -26.0
+        -34.0,
+        -34.0
       ],
-      "z_offset": 0.8
+      "z_offset": 1.1
     },
     {
       "name": "lantern_right",
       "offset_px": [
-        28.0,
-        -26.0
+        34.0,
+        -34.0
       ],
-      "z_offset": 0.8
+      "z_offset": 1.1
+    },
+    {
+      "name": "chimney_top",
+      "offset_px": [
+        -39.0,
+        -104.0
+      ],
+      "z_offset": 3.2
     }
   ],
   "bands": [
     {
       "name": "stone_plinth",
-      "x": 8,
-      "y": 64,
-      "width": 80,
-      "height": 20,
-      "base_h": 8,
-      "top_h": 60,
+      "x": 10,
+      "y": 82,
+      "width": 108,
+      "height": 28,
+      "base_h": 78,
+      "top_h": 124,
       "material_id": 2,
       "semantic_group": "stone",
-      "is_canopy": false
+      "is_canopy": false,
+      "surface_profile": "vertical_wall"
     },
     {
       "name": "timber_facade",
-      "x": 10,
-      "y": 38,
-      "width": 76,
-      "height": 26,
-      "base_h": 60,
-      "top_h": 148,
+      "x": 12,
+      "y": 48,
+      "width": 104,
+      "height": 36,
+      "base_h": 124,
+      "top_h": 182,
       "material_id": 1,
       "semantic_group": "wood",
-      "is_canopy": false
+      "is_canopy": false,
+      "surface_profile": "vertical_wall"
+    },
+    {
+      "name": "chimney_stack",
+      "x": 18,
+      "y": 4,
+      "width": 14,
+      "height": 28,
+      "base_h": 212,
+      "top_h": 254,
+      "material_id": 2,
+      "semantic_group": "stone",
+      "is_canopy": true,
+      "surface_profile": "vertical_wall"
     },
     {
       "name": "gabled_roof_canopy",
       "x": 2,
-      "y": 4,
-      "width": 92,
-      "height": 38,
-      "base_h": 148,
-      "top_h": 245,
+      "y": 8,
+      "width": 124,
+      "height": 46,
+      "base_h": 176,
+      "top_h": 248,
       "material_id": 1,
       "semantic_group": "wood",
-      "is_canopy": true
+      "is_canopy": true,
+      "surface_profile": "sloped_roof"
     }
   ]
 }

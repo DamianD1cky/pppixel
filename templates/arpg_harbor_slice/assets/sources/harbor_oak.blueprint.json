@@ -1,38 +1,43 @@
 {
   "key": "harbor_oak",
-  "canvas_width": 64,
-  "canvas_height": 72,
-  "pivot_px": [32.0, 68.0],
-  "height_scale": 2.0,
+  "canvas_width": 72,
+  "canvas_height": 84,
+  "pivot_px": [
+    36.0,
+    80.0
+  ],
+  "height_scale": 2.8,
   "footprint_collider": {
     "shape": "circle",
-    "radius": 0.42
+    "radius": 0.48
   },
   "sockets": [],
   "bands": [
     {
       "name": "oak_trunk",
-      "x": 22,
-      "y": 40,
-      "width": 20,
-      "height": 28,
-      "base_h": 10,
-      "top_h": 110,
+      "x": 20,
+      "y": 46,
+      "width": 32,
+      "height": 34,
+      "base_h": 94,
+      "top_h": 152,
       "material_id": 1,
       "semantic_group": "wood",
-      "is_canopy": false
+      "is_canopy": false,
+      "surface_profile": "vertical_wall"
     },
     {
       "name": "oak_canopy",
       "x": 4,
       "y": 4,
-      "width": 56,
-      "height": 42,
-      "base_h": 118,
-      "top_h": 236,
+      "width": 64,
+      "height": 50,
+      "base_h": 154,
+      "top_h": 250,
       "material_id": 4,
       "semantic_group": "foliage",
-      "is_canopy": true
+      "is_canopy": true,
+      "surface_profile": "dome_canopy"
     }
   ]
 }

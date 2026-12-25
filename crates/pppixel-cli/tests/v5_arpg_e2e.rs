@@ -285,10 +285,21 @@ fn v5_tier1_tier2_quality_gate_schema_rejection_and_flagship_slice() {
     // 4. Legacy PPPAK v2 rejection -> EngineError::IncompatibleArchive.
     let legacy_pak = root.join("legacy_v2.pppak");
     let mut hdr = Vec::new();
-    hdr.extend_from_slice(b"PPPAK\0\0\0");
+    hdr.extend_from_slice(b"PPPK");
     hdr.extend_from_slice(&2u32.to_le_bytes());
     std::fs::write(&legacy_pak, &hdr).unwrap();
     let pak_err = PakVfs::from_file(&legacy_pak).unwrap_err();
+    assert!(
+        matches!(
+            pak_err,
+            pppixel_core::EngineError::IncompatibleArchiveVersion {
+                found: 2,
+                expected: 3,
+                ..
+            }
+        ),
+        "expected IncompatibleArchiveVersion, got {pak_err:?}"
+    );
     let cli_pak_err = pppixel_cli::protocol::CliFailure::from_engine("pak.open", &pak_err);
     assert_eq!(cli_pak_err.exit_code, EXIT_SCHEMA_OR_ARCHIVE);
 
@@ -320,6 +331,68 @@ fn v5_tier1_tier2_quality_gate_schema_rejection_and_flagship_slice() {
         RuntimeEngine::load_from_source(&ProjectSource::Pak(harbor_vfs), 42).unwrap();
     assert!(harbor_rt.registry.anim_sets.contains_key("knight"));
     assert!(harbor_rt.registry.anim_sets.contains_key("raider"));
+
+    // Verify WASD directional facing updates (not locked South) & sword hitbox follows facing.
+    let player_eid = harbor_rt
+        .sim
+        .entities
+        .iter()
+        .find_map(|(id, e)| e.is_player.then_some(id))
+        .unwrap();
+    harbor_rt
+        .step_fixed(&pppixel_core::InputFrame {
+            move_vec: [1.0, 0.0],
+            pressed: vec![pppixel_core::InputAction::PrimaryAttack],
+            ..pppixel_core::InputFrame::default()
+        })
+        .unwrap();
+    assert_eq!(
+        harbor_rt.sim.entities.get(player_eid).unwrap().facing,
+        pppixel_core::Facing8::East
+    );
+    let hb_east = harbor_rt
+        .sim
+        .combat_states
+        .get(player_eid)
+        .unwrap()
+        .active_hitbox
+        .as_ref()
+        .expect("slash hitbox active");
+    assert!(
+        hb_east.offset[0] > 0.5,
+        "hitbox should face East, got {:?}",
+        hb_east.offset
+    );
+
+    // Verify equipment panel closes & reopens cleanly via button click AND OpenMenu hotkey (`KeyI`/`Escape`).
+    harbor_rt.rebuild_ui_nodes([1280, 720]);
+    assert!(harbor_rt.ui_roots.iter().any(|n| n.id == "equipment_panel"));
+    harbor_rt
+        .step_fixed(&pppixel_core::InputFrame {
+            ui_intents: vec![pppixel_core::UiIntent {
+                kind: "toggle_equipment".into(),
+                payload: "toggle".into(),
+            }],
+            ..pppixel_core::InputFrame::default()
+        })
+        .unwrap();
+    harbor_rt.rebuild_ui_nodes([1280, 720]);
+    assert!(
+        !harbor_rt.ui_roots.iter().any(|n| n.id == "equipment_panel"),
+        "equipment panel should close on button toggle"
+    );
+    harbor_rt
+        .step_fixed(&pppixel_core::InputFrame {
+            pressed: vec![pppixel_core::InputAction::OpenMenu],
+            ..pppixel_core::InputFrame::default()
+        })
+        .unwrap();
+    harbor_rt.rebuild_ui_nodes([1280, 720]);
+    assert!(
+        harbor_rt.ui_roots.iter().any(|n| n.id == "equipment_panel"),
+        "equipment panel should reopen on OpenMenu hotkey"
+    );
+
     // Verify PakVfs save_slot / load_slot uses user-writable save_dir and resyncs time_sec.
     harbor_rt
         .step_fixed(&pppixel_core::InputFrame::default())
@@ -396,6 +469,35 @@ fn v5_pppixeld_http_health_rpc_and_scope_enforcement() {
     ));
     assert!(rpc_escape.starts_with("HTTP/1.1 400"));
     assert!(rpc_escape.contains("\"ok\":false"));
+
+    // Non-existent relative `..` escape must be rejected (HTTP 400).
+    let body_dotdot = r#"{"argv":["project","init","../pppixel_escaped_test"]}"#;
+    let rpc_dotdot = http_req(&format!(
+        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_dotdot.len(),
+        body_dotdot
+    ));
+    assert!(rpc_dotdot.starts_with("HTTP/1.1 400"));
+    assert!(rpc_dotdot.contains("\"ok\":false"));
+
+    // Path-valued flags (`--out`, `--file`) escaping project root must be rejected (HTTP 400).
+    let body_out_escape = r#"{"argv":["render","capture","--out","/tmp/pppixel_escaped.png"]}"#;
+    let rpc_out_escape = http_req(&format!(
+        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_out_escape.len(),
+        body_out_escape
+    ));
+    assert!(rpc_out_escape.starts_with("HTTP/1.1 400"));
+    assert!(rpc_out_escape.contains("\"ok\":false"));
+
+    let body_file_escape = r#"{"argv":["asset","import-tiled","--file","/etc/passwd"]}"#;
+    let rpc_file_escape = http_req(&format!(
+        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_file_escape.len(),
+        body_file_escape
+    ));
+    assert!(rpc_file_escape.starts_with("HTTP/1.1 400"));
+    assert!(rpc_file_escape.contains("\"ok\":false"));
 
     let _ = http_req("POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     let status = child.wait().unwrap();

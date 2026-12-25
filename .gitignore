@@ -7,3 +7,5 @@ egm_*.md
 /captures
 *.swp
 *.swo
+__pycache__/
+*.pyc

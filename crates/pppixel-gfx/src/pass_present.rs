@@ -3,11 +3,29 @@ use pppixel_core::ViewportTransform;
 
 use crate::gbuffer::{DebugViewMode, StageGBuffer};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresentFilterMode {
+    Nearest,
+    #[default]
+    SharpSubpixelSeam,
+}
+
+impl PresentFilterMode {
+    #[inline]
+    pub fn as_f32(self) -> f32 {
+        match self {
+            Self::Nearest => 0.0,
+            Self::SharpSubpixelSeam => 1.0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct PresentUniforms {
     present_rect: [f32; 4],
     scale_offset_mode: [f32; 4],
+    filter_params: [f32; 4],
 }
 
 pub struct StagePresentPass {
@@ -16,6 +34,7 @@ pub struct StagePresentPass {
     input_bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
+    pub filter_mode: PresentFilterMode,
 }
 
 impl StagePresentPass {
@@ -101,6 +120,7 @@ impl StagePresentPass {
             input_bgl,
             uniform_buf,
             uniform_bg,
+            filter_mode: PresentFilterMode::SharpSubpixelSeam,
         }
     }
 
@@ -168,6 +188,7 @@ impl StagePresentPass {
                 viewport.camera.present_offset_phys.y as f32,
                 debug_mode.as_u32() as f32,
             ],
+            filter_params: [self.filter_mode.as_f32(), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -206,6 +227,7 @@ impl StagePresentPass {
             present_rect: [0.0, 0.0, stage_size[0] as f32, stage_size[1] as f32],
             // In stage_present.wgsl: stage_x = floor((px.x - 0 - 1) / 1) + 1 == floor(px.x)
             scale_offset_mode: [1.0, 1.0, 1.0, debug_mode as u32 as f32],
+            filter_params: [0.0, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 

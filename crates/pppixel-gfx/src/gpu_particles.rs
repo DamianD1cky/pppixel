@@ -59,6 +59,7 @@ struct ParticleRenderUniforms {
     cam0: [f32; 4],
     cam1: [f32; 4],
     stage_h_pad: [f32; 4],
+    view_proj: [[f32; 4]; 4],
 }
 
 /// Purely decorative 2.5D GPU compute particle pass (Pass 5).
@@ -505,6 +506,11 @@ impl GpuParticle25DPass {
         };
         queue.write_buffer(&self.sim_uniform_buf, 0, bytemuck::bytes_of(&sim_u));
 
+        let (view_proj, is_persp) = if let Some(persp) = viewport.perspective {
+            (persp.view_proj.to_cols_array_2d(), 1.0_f32)
+        } else {
+            (glam::Mat4::IDENTITY.to_cols_array_2d(), 0.0_f32)
+        };
         let ren_u = ParticleRenderUniforms {
             cam0: sim_u.cam0,
             cam1: [
@@ -513,7 +519,8 @@ impl GpuParticle25DPass {
                 viewport.config.height_scale_y,
                 gbuf.width as f32,
             ],
-            stage_h_pad: [gbuf.height as f32, 0.0, 0.0, 0.0],
+            stage_h_pad: [gbuf.height as f32, is_persp, 0.0, 0.0],
+            view_proj,
         };
         queue.write_buffer(&self.render_uniform_buf, 0, bytemuck::bytes_of(&ren_u));
 

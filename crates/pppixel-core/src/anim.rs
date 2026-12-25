@@ -140,6 +140,8 @@ pub struct AnimAssetSet {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimFsmState {
+    #[serde(default)]
+    pub anim_set_key: Option<String>,
     pub clip: String,
     pub facing: Facing8,
     pub frame_index: usize,
@@ -154,6 +156,7 @@ pub struct AnimFsmState {
 impl Default for AnimFsmState {
     fn default() -> Self {
         Self {
+            anim_set_key: None,
             clip: "idle".to_string(),
             facing: Facing8::South,
             frame_index: 0,

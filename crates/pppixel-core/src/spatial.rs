@@ -1,4 +1,4 @@
-use glam::{IVec2, Vec2, Vec3};
+use glam::{IVec2, Mat4, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult, ErrorStage};
@@ -38,6 +38,35 @@ impl Default for WorldPos25D {
     }
 }
 
+fn default_fov_y_deg() -> f32 {
+    36.0
+}
+
+fn default_pitch_deg() -> f32 {
+    46.0
+}
+
+fn default_yaw_deg() -> f32 {
+    0.0
+}
+
+fn default_cam_distance() -> f32 {
+    16.5
+}
+
+fn default_target_z() -> f32 {
+    0.7
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CameraProjection {
+    #[default]
+    #[serde(rename = "ortho_25d")]
+    Ortho25D,
+    #[serde(rename = "perspective_hd2d")]
+    PerspectiveHd2D,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Camera25DConfig {
     pub virtual_width: u32,
@@ -45,6 +74,18 @@ pub struct Camera25DConfig {
     pub pixels_per_unit: f32,
     pub foreshorten_y: f32,
     pub height_scale_y: f32,
+    #[serde(default)]
+    pub projection: CameraProjection,
+    #[serde(default = "default_fov_y_deg")]
+    pub fov_y_deg: f32,
+    #[serde(default = "default_pitch_deg")]
+    pub pitch_deg: f32,
+    #[serde(default = "default_yaw_deg")]
+    pub yaw_deg: f32,
+    #[serde(default = "default_cam_distance")]
+    pub cam_distance: f32,
+    #[serde(default = "default_target_z")]
+    pub target_z: f32,
 }
 
 impl Default for Camera25DConfig {
@@ -55,6 +96,12 @@ impl Default for Camera25DConfig {
             pixels_per_unit: 32.0,
             foreshorten_y: 0.75,
             height_scale_y: 1.0,
+            projection: CameraProjection::Ortho25D,
+            fov_y_deg: default_fov_y_deg(),
+            pitch_deg: default_pitch_deg(),
+            yaw_deg: default_yaw_deg(),
+            cam_distance: default_cam_distance(),
+            target_z: default_target_z(),
         }
     }
 }
@@ -89,6 +136,33 @@ impl Camera25DConfig {
             return Err(EngineError::Validation {
                 stage: ErrorStage::Spatial,
                 message: format!("height_scale_y must be > 0, got {}", self.height_scale_y),
+            });
+        }
+        if !self.fov_y_deg.is_finite() || !(15.0..=85.0).contains(&self.fov_y_deg) {
+            return Err(EngineError::Validation {
+                stage: ErrorStage::Spatial,
+                message: format!("fov_y_deg must be in [15.0, 85.0], got {}", self.fov_y_deg),
+            });
+        }
+        if !self.pitch_deg.is_finite() || !(15.0..=85.0).contains(&self.pitch_deg) {
+            return Err(EngineError::Validation {
+                stage: ErrorStage::Spatial,
+                message: format!("pitch_deg must be in [15.0, 85.0], got {}", self.pitch_deg),
+            });
+        }
+        if !self.yaw_deg.is_finite() || !(-180.0..=180.0).contains(&self.yaw_deg) {
+            return Err(EngineError::Validation {
+                stage: ErrorStage::Spatial,
+                message: format!("yaw_deg must be in [-180.0, 180.0], got {}", self.yaw_deg),
+            });
+        }
+        if !self.cam_distance.is_finite() || !(2.0..=120.0).contains(&self.cam_distance) {
+            return Err(EngineError::Validation {
+                stage: ErrorStage::Spatial,
+                message: format!(
+                    "cam_distance must be in [2.0, 120.0], got {}",
+                    self.cam_distance
+                ),
             });
         }
         Ok(())
@@ -142,12 +216,72 @@ pub struct SubpixelCameraState {
     pub stage_tex_size: [u32; 2],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerspectiveCameraMatrices {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub view: Mat4,
+    pub proj: Mat4,
+    pub view_proj: Mat4,
+    pub inv_view_proj: Mat4,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl PerspectiveCameraMatrices {
+    pub fn from_config(config: &Camera25DConfig, cam_world: Vec2) -> Self {
+        let [stage_w, stage_h] = config.stage_texture_size();
+        let aspect = (stage_w as f32) / (stage_h.max(1) as f32);
+        let pitch = config.pitch_deg.to_radians();
+        let yaw = config.yaw_deg.to_radians();
+        let target = Vec3::new(cam_world.x, config.target_z, cam_world.y);
+        let eye_offset = Vec3::new(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ) * config.cam_distance;
+        let eye = target + eye_offset;
+        let forward = (target - eye).normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward).normalize();
+        let near = 0.25_f32;
+        let far = 180.0_f32;
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let proj = Mat4::perspective_rh(config.fov_y_deg.to_radians(), aspect, near, far);
+        let view_proj = proj * view;
+        let inv_view_proj = view_proj.inverse();
+        Self {
+            eye,
+            target,
+            forward,
+            right,
+            up,
+            view,
+            proj,
+            view_proj,
+            inv_view_proj,
+            near,
+            far,
+        }
+    }
+
+    /// Maps engine world `(x=East, y=South, z=Up)` to Y-up RH 3D render space `(x, z, y)`.
+    #[inline]
+    pub fn world_to_render_vec3(pos: WorldPos25D) -> Vec3 {
+        Vec3::new(pos.x, pos.z, pos.y)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewportTransform {
     pub config: Camera25DConfig,
     pub camera: SubpixelCameraState,
     pub present: IntegerPresentFit,
     pub window_size: [u32; 2],
+    pub perspective: Option<PerspectiveCameraMatrices>,
 }
 
 impl ViewportTransform {
@@ -170,10 +304,19 @@ impl ViewportTransform {
         let frac_x = cam_px_x - snap_x as f32;
         let frac_y = cam_px_y - snap_y as f32;
         let scale_f = present.scale as f32;
-        let present_offset_phys = IVec2::new(
-            -(frac_x * scale_f).round() as i32,
-            -(frac_y * scale_f).round() as i32,
-        );
+        let perspective = if config.projection == CameraProjection::PerspectiveHd2D {
+            Some(PerspectiveCameraMatrices::from_config(&config, cam_world))
+        } else {
+            None
+        };
+        let present_offset_phys = if perspective.is_some() {
+            IVec2::ZERO
+        } else {
+            IVec2::new(
+                -(frac_x * scale_f).round() as i32,
+                -(frac_y * scale_f).round() as i32,
+            )
+        };
         let stage_tex_size = config.stage_texture_size();
         Self {
             config,
@@ -186,11 +329,29 @@ impl ViewportTransform {
             },
             present,
             window_size: [window_width, window_height],
+            perspective,
         }
+    }
+
+    pub fn is_perspective_hd2d(&self) -> bool {
+        self.perspective.is_some()
     }
 
     /// Projects a world 2.5D position into the snapped `(W_vis + 2) x (H_vis + 2)` stage texture.
     pub fn world_to_stage_px(&self, pos: WorldPos25D) -> Vec2 {
+        if let Some(persp) = &self.perspective {
+            let p3 = PerspectiveCameraMatrices::world_to_render_vec3(pos);
+            let clip = persp.view_proj * Vec4::new(p3.x, p3.y, p3.z, 1.0);
+            let inv_w = if clip.w.abs() > 1e-5 { 1.0 / clip.w } else { 1.0 };
+            let ndc_x = clip.x * inv_w;
+            let ndc_y = clip.y * inv_w;
+            let stage_w = self.camera.stage_tex_size[0] as f32;
+            let stage_h = self.camera.stage_tex_size[1] as f32;
+            return Vec2::new(
+                (ndc_x * 0.5 + 0.5) * stage_w,
+                (0.5 - ndc_y * 0.5) * stage_h,
+            );
+        }
         let half_w = self.config.virtual_width as f32 * 0.5 + 1.0;
         let half_h = self.config.virtual_height as f32 * 0.5 + 1.0;
         let world_px_x = pos.x * self.config.pixels_per_unit;
@@ -231,6 +392,25 @@ impl ViewportTransform {
 
     /// Inverse-maps a stage pixel onto the horizontal ground plane at elevation `ground_z`.
     pub fn stage_px_to_world_at_z(&self, stage_px: Vec2, ground_z: f32) -> WorldPos25D {
+        if let Some(persp) = &self.perspective {
+            let stage_w = self.camera.stage_tex_size[0].max(1) as f32;
+            let stage_h = self.camera.stage_tex_size[1].max(1) as f32;
+            let ndc_x = (stage_px.x / stage_w) * 2.0 - 1.0;
+            let ndc_y = 1.0 - (stage_px.y / stage_h) * 2.0;
+            let near_h = persp.inv_view_proj * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+            let far_h = persp.inv_view_proj * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+            let near_p = near_h.truncate() / near_h.w.max(1e-6);
+            let far_p = far_h.truncate() / far_h.w.max(1e-6);
+            let dir = (far_p - near_p).normalize_or_zero();
+            if dir.y.abs() > 1e-5 {
+                let t = (ground_z - near_p.y) / dir.y;
+                if t.is_finite() && t > 0.0 {
+                    let hit = near_p + dir * t;
+                    return WorldPos25D::new(hit.x, hit.z, ground_z);
+                }
+            }
+            return WorldPos25D::new(self.camera.cam_world.x, self.camera.cam_world.y, ground_z);
+        }
         let half_w = self.config.virtual_width as f32 * 0.5 + 1.0;
         let half_h = self.config.virtual_height as f32 * 0.5 + 1.0;
         let world_px_x = stage_px.x - half_w + self.camera.cam_snap_px.x as f32;

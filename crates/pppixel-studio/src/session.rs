@@ -214,6 +214,7 @@ pub struct StudioSession {
     pub external_conflict: bool,
     pub show_colliders: bool,
     pub drag_origin: Option<(u32, WorldPos25D)>,
+    pub collider_drag_origin: Option<(u32, Collider2D)>,
     pub rename_buffer: Option<(u32, String)>,
     pub logs: LogRingBuffer,
     undo_stack: Vec<SceneCommand>,
@@ -249,6 +250,7 @@ impl StudioSession {
             external_conflict: false,
             show_colliders: false,
             drag_origin: None,
+            collider_drag_origin: None,
             rename_buffer: None,
             logs,
             undo_stack: Vec::new(),
@@ -341,6 +343,7 @@ impl StudioSession {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.drag_origin = None;
+        self.collider_drag_origin = None;
         self.rename_buffer = None;
         self.dirty = false;
         self.external_conflict = false;
@@ -486,6 +489,7 @@ impl StudioSession {
                         self.undo_stack.clear();
                         self.redo_stack.clear();
                         self.drag_origin = None;
+                        self.collider_drag_origin = None;
                         self.rename_buffer = None;
                         self.external_conflict = false;
                         self.sync_sim_from_scene();

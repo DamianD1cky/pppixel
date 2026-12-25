@@ -36,15 +36,31 @@ function M.on_fixed_step(world, ctx, input, dt)
 
     ctx:set_vel(pid, input.move_x * speed, input.move_y * speed)
 
+    local mx, my = input.move_x or 0, input.move_y or 0
+    local moving = (mx * mx + my * my) > 0.01
     local facing = world:get_facing(pid) or "south"
+    local ax, ay = input.aim_dir_x, input.aim_dir_y
+    if ax and ay and (ax * ax + ay * ay) > 0.01 then
+        if math.abs(ax) >= math.abs(ay) then
+            facing = ax > 0 and "east" or "west"
+        else
+            facing = ay > 0 and "south" or "north"
+        end
+    elseif moving then
+        if math.abs(mx) >= math.abs(my) then
+            facing = mx > 0 and "east" or "west"
+        else
+            facing = my > 0 and "south" or "north"
+        end
+    end
+
     local slash_rem = world:bb_get("slash_frames") or 0
     if input.pressed["primary_attack"] then
         ctx:play_anim(pid, "attack", facing, true)
-        Combat.trigger_slash(world, ctx, pid)
+        Combat.trigger_slash(world, ctx, pid, facing)
     else
         Combat.tick_slash(world, ctx, pid)
         if slash_rem <= 0 then
-            local moving = (input.move_x * input.move_x + input.move_y * input.move_y) > 0.01
             ctx:play_anim(pid, moving and "walk" or "idle", facing, false)
         end
     end

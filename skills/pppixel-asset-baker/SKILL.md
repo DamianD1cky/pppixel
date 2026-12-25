@@ -15,7 +15,7 @@ Use this skill when creating, importing, baking, or auditing 2D/2.5D pixel-art a
 ## Mandatory Quality Gates (Non-Bypassable)
 - **`AlphaFringeGate`**: Rejects soft semi-transparent alpha halo bleed around pixel silhouettes.
 - **`MixelAlignmentGate`**: Detects mixed-resolution blur / sub-pixel mixel artifacts on source pixel art.
-- **`LightingVarianceGate`**: Rejects flat/unshaded or low-variance baked lighting surfaces.
+- **`LightingVarianceGate`**: Rejects excessive source luminance variance (`stddev` above threshold) to block pre-lit/pre-shadowed AI art that would double-shade under 2.5D relighting.
 - **`VramBudgetGate`**: Enforces the scene VRAM budget alongside the `<= 65,535` `SceneSwatchTable` slot cap and `<= 4096x4096` atlas page limit (`AtlasPageBuilder`).
 
 ## CLI Workflow

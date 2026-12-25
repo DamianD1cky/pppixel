@@ -335,12 +335,14 @@ impl CommandBuffer {
                 }
                 CombatCmd::SetInvuln { target_id, invuln } => {
                     if let Some(&eid) = sim.stable_index.get(target_id) {
-                        let combat = sim.combat_states.entry(eid).unwrap().or_insert(CombatState {
-                            hp: 100,
-                            max_hp: 100,
-                            ..Default::default()
-                        });
-                        combat.invuln = *invuln;
+                        if let Some(entry) = sim.combat_states.entry(eid) {
+                            let combat = entry.or_insert(CombatState {
+                                hp: 100,
+                                max_hp: 100,
+                                ..Default::default()
+                            });
+                            combat.invuln = *invuln;
+                        }
                     }
                 }
                 CombatCmd::SetHitstop { frames } => {
@@ -353,18 +355,20 @@ impl CommandBuffer {
                     damage_tag,
                 } => {
                     if let Some(&eid) = sim.stable_index.get(stable_id) {
-                        let combat = sim.combat_states.entry(eid).unwrap().or_insert(CombatState {
-                            hp: 100,
-                            max_hp: 100,
-                            ..Default::default()
-                        });
-                        combat.active_hitbox = Some(ActiveHitbox {
-                            shape: Collider2D::Circle {
-                                radius: radius.max(0.05),
-                            },
-                            offset: *offset,
-                            damage_tag: damage_tag.clone(),
-                        });
+                        if let Some(entry) = sim.combat_states.entry(eid) {
+                            let combat = entry.or_insert(CombatState {
+                                hp: 100,
+                                max_hp: 100,
+                                ..Default::default()
+                            });
+                            combat.active_hitbox = Some(ActiveHitbox {
+                                shape: Collider2D::Circle {
+                                    radius: radius.max(0.05),
+                                },
+                                offset: *offset,
+                                damage_tag: damage_tag.clone(),
+                            });
+                        }
                     }
                 }
                 CombatCmd::DisableHitbox { stable_id } => {

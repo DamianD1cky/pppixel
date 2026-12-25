@@ -5,66 +5,84 @@
   "entries": {
     "dock_crate": {
       "key": "dock_crate",
-      "tier": 0,
+      "tier": 1,
       "source_path": "assets/sources/dock_crate.png",
       "output_path": "assets/baked/bundle.json",
-      "content_sha256": "2970e29acbfc9947ccd328e4676213089c53fbbd3b1445faf4dd815f8dae0be7",
+      "content_sha256": "72e7f41755b386bc3347dda0c2eae45df1a022cd373fb81f4b7474686d12c6ed",
       "atlas_page": 0,
-      "vram_bytes": 4032
+      "vram_bytes": 7616
+    },
+    "harbor_barrel": {
+      "key": "harbor_barrel",
+      "tier": 1,
+      "source_path": "assets/sources/harbor_barrel.png",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "a13c42ad20f594d900a668b689fac34227f992cc5fbd98c4f40c7eab42060a44",
+      "atlas_page": 0,
+      "vram_bytes": 5040
+    },
+    "harbor_boat": {
+      "key": "harbor_boat",
+      "tier": 1,
+      "source_path": "assets/sources/harbor_boat.png",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "a3dec97b88746576caa22c6f624c4e90de71b344a5800d14045c78e8473213f5",
+      "atlas_page": 0,
+      "vram_bytes": 16128
     },
     "harbor_lantern": {
       "key": "harbor_lantern",
-      "tier": 0,
+      "tier": 1,
       "source_path": "assets/sources/harbor_lantern.png",
       "output_path": "assets/baked/bundle.json",
-      "content_sha256": "084882fce28ca4d13d450790afc6c39f475fa1314da8b1151867e9c4171c4057",
+      "content_sha256": "7536de0561f6ad74d8a76d568f898ac9e8d3d0c9e7f56e5e92a9ef07f453e467",
       "atlas_page": 0,
-      "vram_bytes": 5040
+      "vram_bytes": 8736
     },
     "harbor_oak": {
       "key": "harbor_oak",
       "tier": 2,
       "source_path": "assets/sources/harbor_oak.blueprint.json",
       "output_path": "assets/baked/bundle.json",
-      "content_sha256": "b60280ec65418a7f36ef5948f58ba4e927b1f652544eed082cd8af9ba4349007",
+      "content_sha256": "896bccf2f740b699d51f70c0b5470fcf290eea913c297fbb502907cf11eb19eb",
       "atlas_page": 0,
-      "vram_bytes": 64512
+      "vram_bytes": 84672
     },
     "harbor_tavern": {
       "key": "harbor_tavern",
       "tier": 2,
       "source_path": "assets/sources/harbor_tavern.blueprint.json",
       "output_path": "assets/baked/bundle.json",
-      "content_sha256": "ee6439077646336e059da56bee03163b4777b2d5e67d4fb31d33ef8bea951823",
+      "content_sha256": "8dc625a9f53d352e6fdaeef2715eaeb19a727b2f9cd509bea75d37914947b388",
       "atlas_page": 0,
-      "vram_bytes": 118272
+      "vram_bytes": 200704
     },
     "harbor_tiles": {
       "key": "harbor_tiles",
-      "tier": 0,
+      "tier": 1,
       "source_path": "assets/sources/harbor_tiles.png",
       "output_path": "assets/baked/bundle.json",
-      "content_sha256": "d9e721a3f7ec9cd28c24065761145a2e558c60755b1c57c668cc7972b5679792",
+      "content_sha256": "e5ce5e459e81a38519824ac150e28f0179b2db9c42f6f65e390bc3d6b28284dc",
       "atlas_page": 0,
-      "vram_bytes": 28672
+      "vram_bytes": 229376
     },
     "knight": {
       "key": "knight",
       "tier": 1,
       "source_path": "assets/sources/knight.aseprite",
       "output_path": "assets/baked/bundle.json",
-      "content_sha256": "9fd6f6100bea9d36d30bf062dca0ce1398ff253e05a8694638d71a79fc19bd79",
+      "content_sha256": "ab337a99e96609a74f52a20a3d59c4a3c942de2d5521dee1c9e0193de96850ac",
       "atlas_page": 0,
-      "vram_bytes": 45696
+      "vram_bytes": 48384
     },
     "raider": {
       "key": "raider",
       "tier": 1,
       "source_path": "assets/sources/raider.aseprite",
       "output_path": "assets/baked/bundle.json",
-      "content_sha256": "3d38c4a8609ab30ccea9cbcf0bae934e747ab1b0f16974b21add7fb39b03d864",
+      "content_sha256": "0e3f76449e3540945bfdadd694d295e3be7c60e001c0a224731fed31c68abf95",
       "atlas_page": 0,
-      "vram_bytes": 45696
+      "vram_bytes": 48384
     }
   }
 }

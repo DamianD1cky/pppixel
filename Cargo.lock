@@ -2164,6 +2164,7 @@ dependencies = [
  "pollster",
  "pppixel-baker",
  "pppixel-core",
+ "serde_json",
  "taffy",
  "thiserror 2.0.21",
  "tracing",

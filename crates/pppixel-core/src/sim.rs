@@ -111,6 +111,7 @@ impl Default for ActionMap {
         key_bindings.insert("MouseLeft".to_string(), InputAction::PrimaryAttack);
         key_bindings.insert("Space".to_string(), InputAction::Dodge);
         key_bindings.insert("KeyE".to_string(), InputAction::Interact);
+        key_bindings.insert("KeyI".to_string(), InputAction::OpenMenu);
         key_bindings.insert("Escape".to_string(), InputAction::OpenMenu);
         key_bindings.insert("Enter".to_string(), InputAction::UiConfirm);
 
@@ -200,6 +201,9 @@ impl SimWorld {
                 active: true,
             };
             let id = sim.spawn_entity(entity);
+            if let Some(anim) = sim.anim_states.get_mut(id) {
+                anim.anim_set_key = placement.anim_set_key.clone();
+            }
             if placement.is_player {
                 sim.camera_pos = placement.pos.xy();
             }
@@ -351,6 +355,12 @@ impl SimWorld {
                 buf.push(ent.active as u8);
             }
             if let Some(anim) = self.anim_states.get(id) {
+                if let Some(key) = &anim.anim_set_key {
+                    buf.push(1);
+                    push_str(&mut buf, key);
+                } else {
+                    buf.push(0);
+                }
                 push_str(&mut buf, &anim.clip);
                 buf.push(anim.facing as u8);
                 buf.extend_from_slice(&(anim.frame_index as u32).to_le_bytes());

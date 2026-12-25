@@ -21,6 +21,24 @@ pub struct MaterialResponse {
     /// 0 = smooth continuous lighting (Feed-the-Kraken style), 3..=6 = posterized pixel shading steps.
     pub posterize_steps: u8,
     pub rim_strength: f32,
+    /// Linear RGB outer silhouette ink color for this material in HD-2D post-process.
+    #[serde(default = "default_outline_color")]
+    pub outline_color: [f32; 3],
+    /// Sun-facing convex bevel highlight strength (`0.0..=0.5`) for crisp pixel-art edges.
+    #[serde(default = "default_edge_highlight")]
+    pub edge_highlight: f32,
+}
+
+fn default_outline_color() -> [f32; 3] {
+    [0.022, 0.012, 0.020]
+}
+
+fn default_edge_highlight() -> f32 {
+    0.14
+}
+
+fn default_semantic_outline_color() -> [f32; 3] {
+    [0.96, 0.74, 0.20]
 }
 
 impl Default for MaterialResponse {
@@ -31,6 +49,8 @@ impl Default for MaterialResponse {
             specular_strength: 0.12,
             posterize_steps: 0,
             rim_strength: 0.15,
+            outline_color: default_outline_color(),
+            edge_highlight: default_edge_highlight(),
         }
     }
 }
@@ -89,6 +109,12 @@ pub struct StyleDnaV5 {
     pub night: LightingGrade,
     pub materials: BTreeMap<u8, MaterialResponse>,
     pub vram_budget_mib: u32,
+    /// Linear RGB outline color used for entities carrying `ENTITY_FLAG_SEMANTIC_OUTLINE`.
+    #[serde(default = "default_semantic_outline_color")]
+    pub semantic_outline_color: [f32; 3],
+    /// Optional scene-wide tonal ramp quantization (`0` = per-material default, `>= 2` = stepped Hi-Bit ramp).
+    #[serde(default)]
+    pub global_posterize_steps: u8,
 }
 
 impl Default for StyleDnaV5 {
@@ -103,6 +129,8 @@ impl Default for StyleDnaV5 {
                 specular_strength: 0.18,
                 posterize_steps: 0,
                 rim_strength: 0.12,
+                outline_color: [0.042, 0.016, 0.009],
+                edge_highlight: 0.16,
             },
         );
         materials.insert(
@@ -113,6 +141,8 @@ impl Default for StyleDnaV5 {
                 specular_strength: 0.10,
                 posterize_steps: 0,
                 rim_strength: 0.10,
+                outline_color: [0.016, 0.018, 0.028],
+                edge_highlight: 0.18,
             },
         );
         materials.insert(
@@ -123,6 +153,8 @@ impl Default for StyleDnaV5 {
                 specular_strength: 0.75,
                 posterize_steps: 0,
                 rim_strength: 0.38,
+                outline_color: [0.014, 0.014, 0.032],
+                edge_highlight: 0.26,
             },
         );
         materials.insert(
@@ -133,6 +165,8 @@ impl Default for StyleDnaV5 {
                 specular_strength: 0.16,
                 posterize_steps: 4,
                 rim_strength: 0.25,
+                outline_color: [0.008, 0.024, 0.014],
+                edge_highlight: 0.10,
             },
         );
         Self {
@@ -143,6 +177,8 @@ impl Default for StyleDnaV5 {
             night: LightingGrade::night_default(),
             materials,
             vram_budget_mib: 512,
+            semantic_outline_color: default_semantic_outline_color(),
+            global_posterize_steps: 0,
         }
     }
 }

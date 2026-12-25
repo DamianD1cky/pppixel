@@ -182,7 +182,7 @@ impl LuauScriptHost {
             })?;
 
         // Strip non-deterministic clock/time/RNG globals before freezing the Luau sandbox so
-        // scripts must use deterministic engine hooks (`world:sim_frame()`, `ctx:rand_f32()`).
+        // scripts rely strictly on deterministic engine state (`world:sim_frame()`, blackboard).
         if let Ok(os_tbl) = lua.globals().get::<Table>("os") {
             for key in ["clock", "time", "date", "difftime", "execute", "exit", "getenv"] {
                 let _ = os_tbl.set(key, Value::Nil);

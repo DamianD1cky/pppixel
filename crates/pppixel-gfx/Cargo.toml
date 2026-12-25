@@ -20,6 +20,7 @@ fontdue.workspace = true
 glam.workspace = true
 naga = { version = "24.0", features = ["wgsl-in"], optional = true }
 pppixel-core = { path = "../pppixel-core" }
+serde_json.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

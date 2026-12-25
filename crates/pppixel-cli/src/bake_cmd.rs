@@ -7,7 +7,7 @@ use pppixel_baker::tier0_png::build_tier0_surface;
 use pppixel_baker::tier1_import::{
     build_tier1_sidecar, import_aseprite_bytes, import_tiled_json, SidecarInputs,
 };
-use pppixel_baker::tier2_blueprint::{bake_tier2_blueprint, Blueprint25D};
+use pppixel_baker::tier2_blueprint::{bake_tier2_blueprint, center_resample_to_grid, Blueprint25D};
 use pppixel_baker::{finalize_raw_asset, BakerConfig, FinalizeAssetInput, BAKER_VERSION};
 use pppixel_core::{
     sha256_hex, AssetManifestV5, BakedAssetManifestEntry, Collider2D, CompiledAsset25D,
@@ -74,6 +74,7 @@ fn bake_sources_with_page_size(
         })?;
         let bp: Blueprint25D = serde_json::from_str(&raw)?;
         let img_path = path.with_file_name(fname.replace(".blueprint.json", ".png"));
+        let bp_stem = fname.trim_end_matches(".blueprint.json").to_string();
         let img = image::open(&img_path)
             .map_err(|err| EngineError::InvalidAssetInput {
                 path: img_path.display().to_string(),
@@ -82,20 +83,37 @@ fn bake_sources_with_page_size(
             .to_rgba8();
         blueprint_images_consumed.insert(img_path.clone(), true);
 
-        let (body_raw, canopy_raw) = bake_tier2_blueprint(&bp, &img, cfg.alpha_threshold)?;
+        let (mut body_raw, mut canopy_raw) = bake_tier2_blueprint(&bp, &img, cfg.alpha_threshold)?;
+        if let Some(em_img) = load_optional_sidecar(&img_path, &bp_stem, "_emissive")? {
+            let em_grid = center_resample_to_grid(&em_img, bp.canvas_width, bp.canvas_height);
+            for y in 0..bp.canvas_height {
+                for x in 0..bp.canvas_width {
+                    let idx = (y as usize) * (bp.canvas_width as usize) + (x as usize);
+                    let em_px = em_grid.get_pixel(x, y).0;
+                    let em_val = if em_px[3] >= cfg.alpha_threshold {
+                        em_px[0]
+                    } else {
+                        0
+                    };
+                    if body_raw.albedo_rgba[idx][3] > 0 {
+                        body_raw.emissive_flags[idx] = em_val;
+                    }
+                    if let Some(ref mut c_raw) = canopy_raw {
+                        if c_raw.albedo_rgba[idx][3] > 0 {
+                            c_raw.emissive_flags[idx] = em_val;
+                        }
+                    }
+                }
+            }
+        }
         let out = finalize_raw_asset(
             FinalizeAssetInput {
                 key: bp.key.clone(),
                 raw_source_for_gates: Some(&img),
                 body_raw: &body_raw,
                 canopy_raw: canopy_raw.as_ref(),
-                collider: Collider2D::Aabb {
-                    half_extents: [
-                        (bp.canvas_width as f32 / 64.0).max(0.5),
-                        (bp.canvas_height as f32 / 96.0).max(0.4),
-                    ],
-                },
-                sockets: Vec::new(),
+                collider: bp.footprint_collider,
+                sockets: bp.sockets.clone(),
                 anim_set: None,
             },
             &cfg,
@@ -140,7 +158,7 @@ fn bake_sources_with_page_size(
             })?;
             let group = infer_semantic_group(&stem);
             let mut imported =
-                import_aseprite_bytes(&stem, &bytes, cfg.alpha_threshold, 1.0, group)?;
+                import_aseprite_bytes(&stem, &bytes, cfg.alpha_threshold, 1.35, group)?;
             if !imported.frames.is_empty() {
                 let mut frame_rects = Vec::with_capacity(imported.frames.len());
                 let mut frame_pivots = Vec::with_capacity(imported.frames.len());
@@ -240,6 +258,15 @@ fn bake_sources_with_page_size(
                 || emissive_sidecar.is_some()
                 || canopy_sidecar.is_some();
 
+            let tile_height_scale = if stem.ends_with("_tiles") {
+                if height_sidecar.is_some() {
+                    1.6
+                } else {
+                    0.04
+                }
+            } else {
+                1.0
+            };
             let (mut body_raw, canopy_raw, collider, tier) = if has_sidecars {
                 let (body, canopy) = build_tier1_sidecar(&SidecarInputs {
                     albedo: &img,
@@ -250,16 +277,16 @@ fn bake_sources_with_page_size(
                     canopy_mask: canopy_sidecar.as_ref(),
                     canopy_artwork: None,
                     alpha_threshold: cfg.alpha_threshold,
-                    height_scale: 1.0,
+                    height_scale: tile_height_scale,
                     default_group: group,
                 })?;
                 (body, canopy, Collider2D::Circle { radius: 0.45 }, 1u8)
             } else {
                 let (body, col) =
-                    build_tier0_surface(&img, cfg.alpha_threshold, group, 0, 1.0, 32.0)?;
+                    build_tier0_surface(&img, cfg.alpha_threshold, group, 0, tile_height_scale, 32.0)?;
                 (body, None, col, 0u8)
             };
-            if stem.ends_with("_tiles") {
+            if stem.ends_with("_tiles") && !has_sidecars {
                 let flat_up = pppixel_core::encode_oct_normal_rg8(glam::Vec3::Z);
                 body_raw.normal_rg.fill(flat_up);
                 body_raw.height_u8.fill(8);

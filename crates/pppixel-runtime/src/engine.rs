@@ -150,11 +150,11 @@ impl RuntimeUiState {
         }
         roots.push(hud_panel);
 
-        let show_equip = self.menu_open
-            || self
-                .hud_slots
-                .get("equip_panel")
-                .is_some_and(|v| v == "open");
+        let show_equip = match self.hud_slots.get("equip_panel").map(String::as_str) {
+            Some("open") => true,
+            Some("closed") => false,
+            _ => self.menu_open,
+        };
         if show_equip {
             let eq_w = 276;
             let mut eq_panel = UiNode::panel("equipment_panel", NineSliceStyle::default());
@@ -496,10 +496,23 @@ impl RuntimeEngine {
 
         // 1. UI intents from native high-res UI or keyboard confirm.
         let mut intents = input.ui_intents.clone();
+        let script_manages_equip = self.ui_state.hud_slots.contains_key("equip_panel");
         if input.pressed.contains(&InputAction::OpenMenu) {
-            self.ui_state.menu_open = !self.ui_state.menu_open;
+            if script_manages_equip {
+                if !intents.iter().any(|i| i.kind == "toggle_equipment") {
+                    intents.push(UiIntent {
+                        kind: "toggle_equipment".to_string(),
+                        payload: "hotkey".to_string(),
+                    });
+                }
+            } else {
+                self.ui_state.menu_open = !self.ui_state.menu_open;
+            }
         }
-        if input.pressed.contains(&InputAction::UiConfirm) && self.ui_state.dialogue.is_some() {
+        if input.pressed.contains(&InputAction::UiConfirm)
+            && self.ui_state.dialogue.is_some()
+            && !intents.iter().any(|i| i.kind == "dialogue_advance")
+        {
             intents.push(UiIntent {
                 kind: "dialogue_advance".to_string(),
                 payload: "confirm".to_string(),
@@ -507,18 +520,8 @@ impl RuntimeEngine {
         }
         let mut facing_overrides = BTreeSet::new();
         for intent in &intents {
-            if intent.kind == "toggle_equipment" {
+            if intent.kind == "toggle_equipment" && !script_manages_equip {
                 self.ui_state.menu_open = !self.ui_state.menu_open;
-                if self
-                    .ui_state
-                    .hud_slots
-                    .get("equip_panel")
-                    .is_some_and(|v| v == "open")
-                {
-                    self.ui_state
-                        .hud_slots
-                        .insert("equip_panel".to_string(), "closed".to_string());
-                }
             }
             let mut cmds = CommandBuffer::default();
             let m = self.script_host.call_on_ui_intent(
@@ -531,6 +534,10 @@ impl RuntimeEngine {
             let fx = cmds.apply_to_sim(&mut self.sim);
             facing_overrides.extend(fx.facing_overrides.iter().copied());
             self.apply_side_effects(fx);
+            bind_entity_assets(&mut self.sim, &self.registry);
+            if let Some(slot_val) = self.ui_state.hud_slots.get("equip_panel") {
+                self.ui_state.menu_open = slot_val == "open";
+            }
         }
 
         // 2. Hitstop freeze frames pause movement/animation while still decaying shake/ripples.
@@ -607,6 +614,7 @@ impl RuntimeEngine {
                 let fx = cmds.apply_to_sim(&mut self.sim);
                 facing_overrides.extend(fx.facing_overrides.iter().copied());
                 self.apply_side_effects(fx);
+                bind_entity_assets(&mut self.sim, &self.registry);
             }
         }
 
@@ -656,13 +664,17 @@ impl RuntimeEngine {
             if !ent.active {
                 continue;
             }
-            let anim_key = self
-                .scene
-                .placements
-                .get(&sid)
-                .and_then(|p| p.anim_set_key.as_deref())
-                .unwrap_or(&ent.asset_key);
             if let Some(fsm) = self.sim.anim_states.get_mut(eid) {
+                let anim_key = fsm
+                    .anim_set_key
+                    .as_deref()
+                    .or_else(|| {
+                        self.scene
+                            .placements
+                            .get(&sid)
+                            .and_then(|p| p.anim_set_key.as_deref())
+                    })
+                    .unwrap_or(&ent.asset_key);
                 fsm.facing = ent.facing;
                 if let Some(anim_set) = self.anim_sets.get(anim_key) {
                     let evs = fsm.step(FIXED_DT_MS, anim_set);
@@ -711,6 +723,7 @@ impl RuntimeEngine {
             total_script_us = total_script_us.saturating_add(m.step_us);
             let fx = cmds.apply_to_sim(&mut self.sim);
             self.apply_side_effects(fx);
+            bind_entity_assets(&mut self.sim, &self.registry);
         }
 
         // 7. Combat hitbox overlap detection -> `on_hit` dispatch.
@@ -769,6 +782,7 @@ impl RuntimeEngine {
             total_script_us = total_script_us.saturating_add(m.step_us);
             let fx = cmds.apply_to_sim(&mut self.sim);
             self.apply_side_effects(fx);
+            bind_entity_assets(&mut self.sim, &self.registry);
         }
 
         // Decrement stun counters deterministically.
@@ -1088,11 +1102,13 @@ fn sanitize_slot_name(slot: &str) -> EngineResult<String> {
 fn resolve_pak_save_dir(pak_path: Option<&Path>, project_name: &str) -> PathBuf {
     if let Some(p) = pak_path {
         if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                let sibling = parent.join(".pppixel_saves");
-                if std::fs::create_dir_all(&sibling).is_ok() {
-                    return sibling;
-                }
+            if !parent.as_os_str().is_empty()
+                && parent
+                    .metadata()
+                    .map(|m| !m.permissions().readonly())
+                    .unwrap_or(false)
+            {
+                return parent.join(".pppixel_saves");
             }
         }
     }

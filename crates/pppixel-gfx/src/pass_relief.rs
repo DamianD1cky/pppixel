@@ -116,6 +116,11 @@ impl FrameDrawBatch {
                 };
                 let tile_sz = tilemap.tile_world_size.max(0.01);
                 let chunk_world = (CHUNK_SIZE as f32) * tile_sz;
+                let ground_h_scale = registry
+                    .get_by_key(&ts.key)
+                    .ok()
+                    .map(|(_, a)| a.body.height_scale)
+                    .unwrap_or(0.04);
 
                 for (&(cx, cy), chunk) in &tilemap.chunks {
                     let cw_x0 = (cx as f32) * chunk_world;
@@ -177,12 +182,12 @@ impl FrameDrawBatch {
                             };
 
                             if let Some(inst) =
-                                emit_tile(chunk.ground[idx], LAYER_TAG_GROUND, 0.04, 0.0)
+                                emit_tile(chunk.ground[idx], LAYER_TAG_GROUND, ground_h_scale, 0.0)
                             {
                                 batch.relief_instances.push(inst);
                             }
                             if let Some(inst) =
-                                emit_tile(chunk.decal[idx], LAYER_TAG_DECAL, 0.04, 0.0)
+                                emit_tile(chunk.decal[idx], LAYER_TAG_DECAL, ground_h_scale, 0.0)
                             {
                                 batch.relief_instances.push(inst);
                             }
@@ -220,10 +225,13 @@ impl FrameDrawBatch {
             let anim = sim.anim_states.get(eid);
             let hit_flash = anim.is_some_and(|a| a.hit_flash_frames > 0);
             let facing = ent.facing;
+            let anim_key = anim
+                .and_then(|fsm| fsm.anim_set_key.as_deref())
+                .unwrap_or(&ent.asset_key);
             let active_anim_frame = anim.and_then(|fsm| {
                 registry
                     .anim_sets
-                    .get(&ent.asset_key)
+                    .get(anim_key)
                     .and_then(|set| set.clips.get(&fsm.clip))
                     .and_then(|clip| clip.track_for(fsm.facing))
                     .and_then(|track| {
@@ -241,7 +249,7 @@ impl FrameDrawBatch {
                 );
                 let has_explicit_facing_track = registry
                     .anim_sets
-                    .get(&ent.asset_key)
+                    .get(anim_key)
                     .and_then(|s| anim.and_then(|a| s.clips.get(&a.clip)))
                     .is_some_and(|c| c.tracks.contains_key(&facing));
                 let fx = if has_explicit_facing_track {

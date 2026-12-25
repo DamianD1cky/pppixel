@@ -12,8 +12,8 @@ local FACING_OFFSETS = {
     northwest = { -0.55, -0.55 },
 }
 
-function Combat.trigger_slash(world, ctx, attacker_id: number)
-    local facing = world:get_facing(attacker_id) or "south"
+function Combat.trigger_slash(world, ctx, attacker_id: number, facing_override: string?)
+    local facing = facing_override or world:get_facing(attacker_id) or "south"
     local off = FACING_OFFSETS[facing] or { 0.0, 0.75 }
     ctx:enable_hitbox(attacker_id, 0.72, off[1], off[2], "harbor_slash")
     ctx:bb_set("slash_frames", 8)

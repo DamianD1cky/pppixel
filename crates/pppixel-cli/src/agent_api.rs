@@ -14,8 +14,9 @@ use crate::bake_cmd::{
 };
 use crate::daemon::run_daemon_blocking;
 use crate::headless::{
-    derive_multi_debug_out_path, parse_debug_modes, parse_viewport, render_capture_to_png,
-    CaptureLayer, HeadlessGpu,
+    derive_multi_debug_out_path, load_exploded_manifest_placements, parse_debug_modes,
+    parse_viewport, render_capture_to_png, render_vox_preview_to_png, render_vox_turntable_to_png,
+    CaptureLayer, HeadlessGpu, VoxPlacementSpec, VoxPreviewOptions, VoxTurntableOptions,
 };
 use crate::protocol::{ApiEnvelope, CliFailure};
 
@@ -57,7 +58,9 @@ pub fn dispatch_cli(args: &[String], warm_gpu: Option<&HeadlessGpu>) -> Result<A
                     "scene info <dir> [--scene <rel>]",
                     "scene add-entity <dir> --name <n> --asset <k> --x <f> --y <f> [--z <f>] [--player] [--expected-revision N]",
                     "scene set-time <dir> --mode day|dusk|night [--expected-revision N]",
-                    "render capture <dir> [--layer stage|ui|composite] [--viewport WxH] [--debug mode[,mode...]] [--step N] [--seed N] --out <png>",
+                    "render capture <dir> [--layer stage|ui|composite] [--viewport WxH] [--debug mode[,mode...]] [--step N] [--seed N] [--yaw DEG] [--pitch DEG] [--fov DEG] [--cam-dist F32] --out <png>",
+                    "render vox-preview [--vox <path>[@x,y,z,yaw,scale]...] [--explode-manifest <manifest.json> --explode F32] [--time day|dusk|night] [--stage WxH] [--viewport WxH] [--yaw DEG] [--pitch DEG] [--fov DEG] [--cam-dist F32] [--target x,y,z] [--voxel-size F32] [--outline F32] [--posterize U8] [--shimmer F32] [--petals U32] [--time-sec F32] [--studio] [--no-ss2x] [--present seam|nearest] [--no-harbor] --out <png>",
+                    "render vox-turntable --vox <path> [--views 4|6] [--time day|dusk|night] [--tile WxH] [--stage WxH] [--pitch DEG] [--fov DEG] [--cam-dist F32] [--voxel-size F32] [--outline F32] [--posterize U8] [--no-ss2x] [--present seam|nearest] --out <png>",
                     "sim verify <dir> [--frames N] [--strict-stateless] [--seed N]",
                     "build desktop <dir> --out <dir> [--player-bin <path>] [--allow-missing-player]",
                     "shaders validate",
@@ -78,6 +81,8 @@ pub fn dispatch_cli(args: &[String], warm_gpu: Option<&HeadlessGpu>) -> Result<A
         ("scene", Some("add-entity")) => cmd_scene_add_entity(&args[2..]),
         ("scene", Some("set-time")) => cmd_scene_set_time(&args[2..]),
         ("render", Some("capture")) => cmd_render_capture(&args[2..], warm_gpu),
+        ("render", Some("vox-preview")) => cmd_render_vox_preview(&args[2..], warm_gpu),
+        ("render", Some("vox-turntable")) => cmd_render_vox_turntable(&args[2..], warm_gpu),
         ("sim", Some("verify")) => cmd_sim_verify(&args[2..]),
         ("build", Some("desktop")) => cmd_build_desktop(&args[2..]),
         ("shaders", Some("validate")) => cmd_shaders_validate(),
@@ -384,10 +389,26 @@ fn cmd_render_capture(
     };
     let steps = parse_optional_u32(args, "--step", "render capture")?.unwrap_or(2);
     let seed = parse_optional_u64(args, "--seed", "render capture")?.unwrap_or(42);
+    let yaw_override = parse_optional_f32(args, "--yaw", "render capture")?;
+    let pitch_override = parse_optional_f32(args, "--pitch", "render capture")?;
+    let fov_override = parse_optional_f32(args, "--fov", "render capture")?;
+    let dist_override = parse_optional_f32(args, "--cam-dist", "render capture")?;
 
     let src = ProjectSource::Directory(PathBuf::from(dir));
     let mut engine = RuntimeEngine::load_from_source(&src, seed)
         .map_err(|e| CliFailure::from_engine("render capture", &e))?;
+    if let Some(yaw) = yaw_override {
+        engine.scene.camera_config.yaw_deg = yaw;
+    }
+    if let Some(pitch) = pitch_override {
+        engine.scene.camera_config.pitch_deg = pitch;
+    }
+    if let Some(fov) = fov_override {
+        engine.scene.camera_config.fov_y_deg = fov;
+    }
+    if let Some(dist) = dist_override {
+        engine.scene.camera_config.cam_distance = dist;
+    }
     let mut last_script_us = 0u64;
     for _ in 0..steps {
         let rep = engine
@@ -438,6 +459,216 @@ fn cmd_render_capture(
         json!({
             "captures": captures,
         }),
+    ))
+}
+
+fn cmd_render_vox_preview(
+    args: &[String],
+    warm_gpu: Option<&HeadlessGpu>,
+) -> Result<ApiEnvelope, CliFailure> {
+    let out_raw = flag_value(args, "--out")
+        .ok_or_else(|| CliFailure::usage("render vox-preview", "missing --out <png>"))?;
+    let mut placements = Vec::new();
+    for idx in 0..args.len() {
+        if args[idx] == "--vox" {
+            let raw = args.get(idx + 1).ok_or_else(|| {
+                CliFailure::usage("render vox-preview", "--vox requires a value")
+            })?;
+            placements.push(VoxPlacementSpec::parse(raw)?);
+        }
+    }
+    let mut manifest_voxel_size = None;
+    if let Some(manifest_raw) = flag_value(args, "--explode-manifest") {
+        let explode_t =
+            parse_optional_f32(args, "--explode", "render vox-preview")?.unwrap_or(1.0);
+        let (exploded_parts, vs_opt) =
+            load_exploded_manifest_placements(Path::new(manifest_raw), explode_t, [0.0, 1.2, 0.0])?;
+        placements.extend(exploded_parts);
+        manifest_voxel_size = vs_opt;
+    }
+    let viewport_size = match flag_value(args, "--viewport") {
+        Some(v) => parse_viewport(v)?,
+        None => [1280, 720],
+    };
+    let stage_size = match flag_value(args, "--stage") {
+        Some(v) => parse_viewport(v)?,
+        None => viewport_size,
+    };
+    let time_of_day = match flag_value(args, "--time").unwrap_or("day") {
+        "day" => TimeOfDay::Day,
+        "dusk" => TimeOfDay::Dusk,
+        "night" => TimeOfDay::Night,
+        other => {
+            return Err(CliFailure::usage(
+                "render vox-preview",
+                format!("invalid --time '{other}' (expected day | dusk | night)"),
+            ));
+        }
+    };
+    let target = match flag_value(args, "--target") {
+        Some(raw) => {
+            let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+            if parts.len() != 3 {
+                return Err(CliFailure::usage(
+                    "render vox-preview",
+                    "invalid --target (expected x,y,z)",
+                ));
+            }
+            [
+                parts[0].parse::<f32>().map_err(|_| {
+                    CliFailure::usage("render vox-preview", "invalid --target x")
+                })?,
+                parts[1].parse::<f32>().map_err(|_| {
+                    CliFailure::usage("render vox-preview", "invalid --target y")
+                })?,
+                parts[2].parse::<f32>().map_err(|_| {
+                    CliFailure::usage("render vox-preview", "invalid --target z")
+                })?,
+            ]
+        }
+        None => [0.5, 1.4, 1.2],
+    };
+
+    let present_filter = match flag_value(args, "--present").unwrap_or("seam") {
+        "seam" => PresentFilterMode::SharpSubpixelSeam,
+        "nearest" => PresentFilterMode::Nearest,
+        other => {
+            return Err(CliFailure::usage(
+                "render vox-preview",
+                format!("invalid --present '{other}' (expected seam | nearest)"),
+            ));
+        }
+    };
+    let posterize_steps = parse_optional_u32(args, "--posterize", "render vox-preview")?
+        .unwrap_or(0)
+        .min(12) as u8;
+
+    let opts = VoxPreviewOptions {
+        placements,
+        stage_size,
+        viewport_size,
+        yaw_deg: parse_optional_f32(args, "--yaw", "render vox-preview")?.unwrap_or(-18.0),
+        pitch_deg: parse_optional_f32(args, "--pitch", "render vox-preview")?.unwrap_or(36.0),
+        fov_y_deg: parse_optional_f32(args, "--fov", "render vox-preview")?.unwrap_or(32.0),
+        cam_distance: parse_optional_f32(args, "--cam-dist", "render vox-preview")?.unwrap_or(24.0),
+        target,
+        time_of_day,
+        voxel_size: parse_optional_f32(args, "--voxel-size", "render vox-preview")?
+            .or(manifest_voxel_size)
+            .unwrap_or(0.045),
+        ao_strength: parse_optional_f32(args, "--ao", "render vox-preview")?.unwrap_or(0.46),
+        outline_strength: parse_optional_f32(args, "--outline", "render vox-preview")?.unwrap_or(0.85),
+        harbor_backdrop: !has_flag(args, "--no-harbor"),
+        supersample_2x: !has_flag(args, "--no-ss2x"),
+        posterize_steps,
+        present_filter,
+        studio_backdrop: has_flag(args, "--studio"),
+        shimmer_strength: parse_optional_f32(args, "--shimmer", "render vox-preview")?
+            .unwrap_or(0.0),
+        sakura_petals: parse_optional_u32(args, "--petals", "render vox-preview")?.unwrap_or(0),
+        time_sec: parse_optional_f32(args, "--time-sec", "render vox-preview")?.unwrap_or(1.4),
+    };
+
+    let owned_gpu;
+    let gpu = match warm_gpu {
+        Some(g) => g,
+        None => {
+            owned_gpu = HeadlessGpu::initialize()?;
+            &owned_gpu
+        }
+    };
+    let summary = render_vox_preview_to_png(gpu, &opts, Path::new(out_raw))?;
+    Ok(ApiEnvelope::ok(
+        "render vox-preview",
+        serde_json::to_value(&summary).unwrap_or(Value::Null),
+    ))
+}
+
+fn cmd_render_vox_turntable(
+    args: &[String],
+    warm_gpu: Option<&HeadlessGpu>,
+) -> Result<ApiEnvelope, CliFailure> {
+    let out_raw = flag_value(args, "--out")
+        .ok_or_else(|| CliFailure::usage("render vox-turntable", "missing --out <png>"))?;
+    let vox_raw = flag_value(args, "--vox")
+        .ok_or_else(|| CliFailure::usage("render vox-turntable", "missing --vox <path>"))?;
+    let views = match parse_optional_u32(args, "--views", "render vox-turntable")?.unwrap_or(6) {
+        4 => 4u8,
+        6 => 6u8,
+        other => {
+            return Err(CliFailure::usage(
+                "render vox-turntable",
+                format!("invalid --views '{other}' (expected 4 or 6)"),
+            ));
+        }
+    };
+    let tile_viewport = match flag_value(args, "--tile") {
+        Some(v) => parse_viewport(v)?,
+        None => [512, 512],
+    };
+    let tile_stage = match flag_value(args, "--stage") {
+        Some(v) => parse_viewport(v)?,
+        None => [
+            (tile_viewport[0] / 2).max(128),
+            (tile_viewport[1] / 2).max(128),
+        ],
+    };
+    let time_of_day = match flag_value(args, "--time").unwrap_or("day") {
+        "day" => TimeOfDay::Day,
+        "dusk" => TimeOfDay::Dusk,
+        "night" => TimeOfDay::Night,
+        other => {
+            return Err(CliFailure::usage(
+                "render vox-turntable",
+                format!("invalid --time '{other}' (expected day | dusk | night)"),
+            ));
+        }
+    };
+    let present_filter = match flag_value(args, "--present").unwrap_or("seam") {
+        "seam" => pppixel_gfx::PresentFilterMode::SharpSubpixelSeam,
+        "nearest" => pppixel_gfx::PresentFilterMode::Nearest,
+        other => {
+            return Err(CliFailure::usage(
+                "render vox-turntable",
+                format!("invalid --present '{other}' (expected seam | nearest)"),
+            ));
+        }
+    };
+    let posterize_steps = parse_optional_u32(args, "--posterize", "render vox-turntable")?
+        .unwrap_or(0)
+        .min(12) as u8;
+
+    let opts = VoxTurntableOptions {
+        vox_path: PathBuf::from(vox_raw),
+        views,
+        tile_stage,
+        tile_viewport,
+        time_of_day,
+        voxel_size: parse_optional_f32(args, "--voxel-size", "render vox-turntable")?
+            .unwrap_or(0.045),
+        ao_strength: parse_optional_f32(args, "--ao", "render vox-turntable")?.unwrap_or(0.48),
+        outline_strength: parse_optional_f32(args, "--outline", "render vox-turntable")?
+            .unwrap_or(0.85),
+        supersample_2x: !has_flag(args, "--no-ss2x"),
+        posterize_steps,
+        present_filter,
+        fov_y_deg: parse_optional_f32(args, "--fov", "render vox-turntable")?.unwrap_or(30.0),
+        pitch_deg: parse_optional_f32(args, "--pitch", "render vox-turntable")?.unwrap_or(26.0),
+        cam_distance_override: parse_optional_f32(args, "--cam-dist", "render vox-turntable")?,
+    };
+
+    let owned_gpu;
+    let gpu = match warm_gpu {
+        Some(g) => g,
+        None => {
+            owned_gpu = HeadlessGpu::initialize()?;
+            &owned_gpu
+        }
+    };
+    let summary = render_vox_turntable_to_png(gpu, &opts, Path::new(out_raw))?;
+    Ok(ApiEnvelope::ok(
+        "render vox-turntable",
+        serde_json::to_value(&summary).unwrap_or(Value::Null),
     ))
 }
 
@@ -594,3 +825,4 @@ fn parse_required_f32(args: &[String], flag: &str, cmd: &str) -> Result<f32, Cli
     raw.parse::<f32>()
         .map_err(|_| CliFailure::usage(cmd, format!("invalid f32 for {flag}: '{raw}'")))
 }
+use pppixel_gfx::PresentFilterMode;

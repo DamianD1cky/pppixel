@@ -196,8 +196,82 @@ fn write_http_json(stream: &mut TcpStream, status: u16, env: &ApiEnvelope) {
     let _ = stream.flush();
 }
 
+/// Resolves `raw_arg` strictly inside `canonical_root`, rejecting `..` escapes even when the
+/// target path does not yet exist on disk, and checking symlink safety via `safe_resolve_in_project`.
+fn resolve_scoped_path(raw_arg: &str, canonical_root: &Path) -> Result<PathBuf, CliFailure> {
+    let raw = Path::new(raw_arg);
+    let rel = if raw.is_absolute() {
+        let mut normalized = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+                std::path::Component::RootDir => normalized.push(comp.as_os_str()),
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => normalized.push(seg),
+                std::path::Component::ParentDir => {
+                    if !normalized.pop() {
+                        return Err(CliFailure::from_engine(
+                            "daemon.rpc",
+                            &EngineError::PathTraversal {
+                                path: raw.to_path_buf(),
+                                root: canonical_root.to_path_buf(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        let stripped = normalized.strip_prefix(canonical_root).map_err(|_| {
+            CliFailure::from_engine(
+                "daemon.rpc",
+                &EngineError::PathTraversal {
+                    path: raw.to_path_buf(),
+                    root: canonical_root.to_path_buf(),
+                },
+            )
+        })?;
+        stripped.to_path_buf()
+    } else {
+        let mut normalized = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => normalized.push(seg),
+                std::path::Component::ParentDir => {
+                    if !normalized.pop() {
+                        return Err(CliFailure::from_engine(
+                            "daemon.rpc",
+                            &EngineError::PathTraversal {
+                                path: raw.to_path_buf(),
+                                root: canonical_root.to_path_buf(),
+                            },
+                        ));
+                    }
+                }
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    return Err(CliFailure::from_engine(
+                        "daemon.rpc",
+                        &EngineError::PathTraversal {
+                            path: raw.to_path_buf(),
+                            root: canonical_root.to_path_buf(),
+                        },
+                    ));
+                }
+            }
+        }
+        normalized
+    };
+
+    if rel.as_os_str().is_empty() {
+        return Ok(canonical_root.to_path_buf());
+    }
+    pppixel_core::safe_resolve_in_project(canonical_root, &rel)
+        .map_err(|e| CliFailure::from_engine("daemon.rpc", &e))
+}
+
 /// Enforces that project-scoped RPC commands stay within the daemon's `ProjectStore` root
-/// (defaulting missing `<dir>` to `store.root()` and rejecting paths outside `store.root()`).
+/// (defaulting missing `<dir>` to `store.root()` and rejecting positional or flag paths outside
+/// `store.root()`).
 fn scope_rpc_argv(argv: &[String], project_root: &Path) -> Result<Vec<String>, CliFailure> {
     if argv.is_empty() {
         return Ok(Vec::new());
@@ -219,11 +293,20 @@ fn scope_rpc_argv(argv: &[String], project_root: &Path) -> Result<Vec<String>, C
     if out.len() >= 2 {
         let mut idx = 2usize;
         let mut positional_idx = None;
+        let mut path_flag_indices: Vec<usize> = Vec::new();
         while idx < out.len() {
-            let a = out[idx].as_str();
-            if a.starts_with("--") {
+            let arg = out[idx].clone();
+            if let Some((flag, val)) = arg.split_once('=') {
+                if matches!(flag, "--out" | "--file" | "--player-bin") {
+                    let resolved = resolve_scoped_path(val, &canonical_root)?;
+                    out[idx] = format!("{flag}={}", resolved.display());
+                }
+                idx += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
                 if matches!(
-                    a,
+                    arg.as_str(),
                     "--player"
                         | "--strict-stateless"
                         | "--no-prewarm"
@@ -232,33 +315,31 @@ fn scope_rpc_argv(argv: &[String], project_root: &Path) -> Result<Vec<String>, C
                 ) {
                     idx += 1;
                 } else {
+                    if matches!(arg.as_str(), "--out" | "--file" | "--player-bin") {
+                        if idx + 1 >= out.len() {
+                            return Err(CliFailure::usage(
+                                "daemon.rpc",
+                                format!("missing value for path flag '{arg}'"),
+                            ));
+                        }
+                        path_flag_indices.push(idx + 1);
+                    }
                     idx += 2;
                 }
                 continue;
             }
-            positional_idx = Some(idx);
-            break;
+            if positional_idx.is_none() {
+                positional_idx = Some(idx);
+            }
+            idx += 1;
+        }
+        for fidx in path_flag_indices {
+            let resolved = resolve_scoped_path(&out[fidx], &canonical_root)?;
+            out[fidx] = resolved.display().to_string();
         }
         if let Some(pidx) = positional_idx {
-            let raw = PathBuf::from(&out[pidx]);
-            let candidate = if raw.is_absolute() {
-                raw
-            } else if out[pidx] == "." {
-                canonical_root.clone()
-            } else {
-                canonical_root.join(&raw)
-            };
-            let canon = candidate.canonicalize().unwrap_or(candidate.clone());
-            if !canon.starts_with(&canonical_root) {
-                return Err(CliFailure::from_engine(
-                    "daemon.rpc",
-                    &EngineError::PathTraversal {
-                        path: PathBuf::from(&out[pidx]),
-                        root: canonical_root,
-                    },
-                ));
-            }
-            out[pidx] = canon.display().to_string();
+            let resolved = resolve_scoped_path(&out[pidx], &canonical_root)?;
+            out[pidx] = resolved.display().to_string();
         } else {
             out.insert(2, canonical_root.display().to_string());
         }

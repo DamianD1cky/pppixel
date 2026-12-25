@@ -96,6 +96,21 @@ impl InputCollector {
         }
     }
 
+    /// Returns true if `button_name` is newly pressed since the previous `build_frame` call.
+    pub fn gamepad_just_pressed(&self, button_name: &str) -> bool {
+        self.gamepad_buttons_down.contains(button_name)
+            && !self.prev_gamepad_buttons_down.contains(button_name)
+    }
+
+    /// Marks a newly-pressed gamepad button as already consumed by UI focus activation so the
+    /// same press does not also trigger a gameplay action (e.g. `South` -> `PrimaryAttack`).
+    pub fn consume_gamepad_press(&mut self, button_name: &str) {
+        if self.gamepad_buttons_down.contains(button_name) {
+            self.prev_gamepad_buttons_down
+                .insert(button_name.to_string());
+        }
+    }
+
     pub fn set_gamepad_left_stick(&mut self, x: f32, y: f32) {
         let deadzone = (self.action_map.stick_deadzone_milli as f32 / 1000.0).clamp(0.0, 0.95);
         self.gamepad_left_stick = [

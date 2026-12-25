@@ -148,6 +148,34 @@ impl PlayerApp {
 
         let mut steps = 0;
         while self.accumulator_sec >= FIXED_DT_SEC && steps < 4 {
+            if steps == 0 {
+                self.input.poll_gamepad();
+                if let Some(gpu) = &mut self.gpu {
+                    if self.input.gamepad_just_pressed("LeftBumper") {
+                        gpu.renderer
+                            .pass_ui
+                            .presentation
+                            .cycle_focus(&gpu.renderer.last_ui_elements, -1);
+                    }
+                    if self.input.gamepad_just_pressed("RightBumper") {
+                        gpu.renderer
+                            .pass_ui
+                            .presentation
+                            .cycle_focus(&gpu.renderer.last_ui_elements, 1);
+                    }
+                    if self.input.gamepad_just_pressed("South") {
+                        if let Some(intent) = gpu
+                            .renderer
+                            .pass_ui
+                            .presentation
+                            .activate_focused(&gpu.renderer.last_ui_elements)
+                        {
+                            self.input.push_ui_intent(intent);
+                            self.input.consume_gamepad_press("South");
+                        }
+                    }
+                }
+            }
             let vp = self.engine.build_viewport(win_w, win_h);
             let input_frame = self.input.build_frame(Some(&vp));
             if let Err(err) = self.engine.step_fixed(&input_frame) {
@@ -351,6 +379,7 @@ impl ApplicationHandler for PlayerApp {
                                         .activate_focused(&gpu.renderer.last_ui_elements)
                                     {
                                         self.input.push_ui_intent(intent);
+                                        return;
                                     }
                                 }
                             }

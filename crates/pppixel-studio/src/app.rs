@@ -79,6 +79,7 @@ struct StudioApp {
     watcher: Option<HotReloadWatcher>,
     input: InputCollector,
     gpu: Option<StudioGpu>,
+    last_viewport_rect_phys: Option<[f32; 4]>,
     last_frame: Instant,
     accumulator_sec: f32,
     fatal_error: Option<String>,
@@ -102,6 +103,7 @@ impl StudioApp {
             watcher,
             input: InputCollector::default(),
             gpu: None,
+            last_viewport_rect_phys: None,
             last_frame: Instant::now(),
             accumulator_sec: 0.0,
             fatal_error: None,
@@ -380,9 +382,6 @@ impl StudioApp {
             gpu.egui_renderer.free_texture(id);
         }
 
-        if let Some([nw, nh]) = ui_res.viewport_size {
-            gpu.ensure_viewport_size(nw, nh);
-        }
         if let Some([u, v]) = ui_res.picked_viewport_uv {
             let phys = Vec2::new(
                 u * gpu.viewport.width as f32,
@@ -391,6 +390,12 @@ impl StudioApp {
             if let Some(stage_px) = vp.phys_to_stage_px(phys) {
                 self.session.pick_at_stage_px(stage_px, &vp);
             }
+        }
+        if let Some(rect) = ui_res.viewport_rect_phys {
+            self.last_viewport_rect_phys = Some(rect);
+        }
+        if let Some([nw, nh]) = ui_res.viewport_size {
+            gpu.ensure_viewport_size(nw, nh);
         }
         if ui_res.request_save {
             if let Err(err) = self.session.save_scene() {
@@ -445,8 +450,15 @@ impl ApplicationHandler for StudioApp {
             if self.session.playing {
                 match &event {
                     WindowEvent::CursorMoved { position, .. } => {
-                        self.input
-                            .set_mouse_phys(position.x as f32, position.y as f32);
+                        let (mx, my) = if let Some([rx, ry, rw, rh]) = self.last_viewport_rect_phys
+                        {
+                            let lx = (position.x as f32 - rx) * (gpu.viewport.width as f32 / rw);
+                            let ly = (position.y as f32 - ry) * (gpu.viewport.height as f32 / rh);
+                            (lx, ly)
+                        } else {
+                            (position.x as f32, position.y as f32)
+                        };
+                        self.input.set_mouse_phys(mx, my);
                     }
                     WindowEvent::MouseInput { state, button, .. } => {
                         let down = *state == ElementState::Pressed;

@@ -77,6 +77,7 @@ fn build_harbor_tavern_asset() -> (Blueprint25D, RgbaImage) {
                 is_canopy: false,
                 semantic_group: SemanticGroup::Stone,
                 material_id: 2,
+                surface_profile: Default::default(),
             },
             ElevationBand {
                 name: "timber_upper".into(),
@@ -89,6 +90,7 @@ fn build_harbor_tavern_asset() -> (Blueprint25D, RgbaImage) {
                 is_canopy: false,
                 semantic_group: SemanticGroup::Wood,
                 material_id: 1,
+                surface_profile: Default::default(),
             },
             ElevationBand {
                 name: "overhanging_roof".into(),
@@ -101,6 +103,7 @@ fn build_harbor_tavern_asset() -> (Blueprint25D, RgbaImage) {
                 is_canopy: true,
                 semantic_group: SemanticGroup::Wood,
                 material_id: 1,
+                surface_profile: Default::default(),
             },
         ],
         sockets: vec![SocketDef {
@@ -855,6 +858,7 @@ fn gate2_full_7pass_harbor_tavern_relight_and_acceptance() {
         pixels_per_unit: 32.0,
         foreshorten_y: 0.75,
         height_scale_y: 1.0,
+        ..Default::default()
     };
     let mut renderer = Renderer25D::new(&device, &cam, wgpu::TextureFormat::Rgba8UnormSrgb)
         .expect("create Renderer25D");
@@ -1382,6 +1386,7 @@ fn gate2_goldfish_review_regressions_and_boundaries() {
         pixels_per_unit: 32.0,
         foreshorten_y: 0.75,
         height_scale_y: 1.0,
+        ..Default::default()
     };
     let mut renderer = Renderer25D::new(&device, &cam, wgpu::TextureFormat::Rgba8UnormSrgb)
         .expect("create Renderer25D");
@@ -2305,6 +2310,7 @@ fn gate2_goldfish_review_regressions_and_boundaries() {
         pixels_per_unit: 32.0,
         foreshorten_y: 0.75,
         height_scale_y: 1.0,
+        ..Default::default()
     };
     let resized_vp = ViewportTransform::new(resized_cam, Vec2::new(5.0, 3.0), 800, 448);
     let resized_water = [WaterZone25D {
@@ -2342,4 +2348,177 @@ fn gate2_goldfish_review_regressions_and_boundaries() {
         )
         .expect("pick after dynamic resize");
     assert_eq!((resized_pick.layer_tag, resized_pick.stable_id), (LAYER_TAG_CANOPY, 403));
+}
+
+#[test]
+fn perspective_hd2d_3d_meshes_shadows_billboards_and_glb_loader() {
+    let (device, queue, _info) =
+        pollster::block_on(Renderer25D::create_headless_device()).expect("headless wgpu device");
+    let cam_left = Camera25DConfig {
+        virtual_width: 320,
+        virtual_height: 180,
+        pixels_per_unit: 32.0,
+        foreshorten_y: 0.75,
+        height_scale_y: 1.0,
+        projection: pppixel_core::CameraProjection::PerspectiveHd2D,
+        fov_y_deg: 36.0,
+        pitch_deg: 44.0,
+        yaw_deg: -18.0,
+        cam_distance: 16.0,
+        target_z: 1.0,
+    };
+    let mut cam_right = cam_left.clone();
+    cam_right.yaw_deg = 22.0;
+
+    let mut renderer = Renderer25D::new(&device, &cam_left, wgpu::TextureFormat::Rgba8UnormSrgb)
+        .expect("create Renderer25D");
+
+    // Minimal synthetic binary .glb triangle to verify pure-Rust GLB 2.0 loader
+    let mut bin = Vec::new();
+    for v in [
+        0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0.0,
+    ] {
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}]}}"#,
+        bin.len(),
+        bin.len()
+    );
+    let mut json_bytes = json_str.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(&bin);
+
+    let glb_path = std::env::temp_dir().join("pppixel_test_tri.glb");
+    std::fs::write(&glb_path, &glb).expect("write test glb");
+    renderer
+        .register_gltf_mesh("custom_glb_prop", &glb_path)
+        .expect("load synthetic .glb mesh");
+    let _ = std::fs::remove_file(&glb_path);
+
+    let mut tilemap = MultiLayerTileMap::new(16, 12, 1.0, "harbor_tiles");
+    for y in 0..12 {
+        for x in 0..16 {
+            let gid = if y < 5 { 1 } else if y < 7 { 13 } else { 17 };
+            tilemap.set_tile(TileLayer::Ground, x, y, gid);
+        }
+    }
+    let mut sim = SimWorld::new(7);
+    sim.spawn_entity(SimEntity {
+        stable_id: 1,
+        name: "harbor_tavern_building".into(),
+        asset_key: "harbor_tavern".into(),
+        asset_id: None,
+        pos: WorldPos25D::new(8.0, 4.5, 0.0),
+        vel: [0.0, 0.0],
+        facing: Facing8::South,
+        body_kind: BodyKind::Static,
+        collider: Collider2D::None,
+        is_player: false,
+        active: true,
+    });
+    sim.spawn_entity(SimEntity {
+        stable_id: 2,
+        name: "custom_prop".into(),
+        asset_key: "custom_glb_prop".into(),
+        asset_id: None,
+        pos: WorldPos25D::new(6.0, 8.0, 0.25),
+        vel: [0.0, 0.0],
+        facing: Facing8::South,
+        body_kind: BodyKind::Static,
+        collider: Collider2D::None,
+        is_player: false,
+        active: true,
+    });
+
+    let registry = AssetRegistry::default();
+    let style = StyleDnaV5::default();
+    let lights = [PointLight25D {
+        name: "test_lamp".into(),
+        pos: WorldPos25D::new(8.0, 7.5, 1.8),
+        color_rgb: [1.0, 0.72, 0.34],
+        intensity: 2.2,
+        radius: 5.0,
+        flicker_amp: 0.0,
+        flicker_hz: 0.0,
+    }];
+    let water = [WaterZone25D {
+        name: "basin".into(),
+        min_xy: [0.0, 9.5],
+        max_xy: [16.0, 14.0],
+        water_z: 0.02,
+        ..Default::default()
+    }];
+    let wind = WindFieldConfig::default();
+
+    let vp_left = ViewportTransform::new(cam_left, Vec2::new(8.0, 7.5), 640, 360);
+    let vp_right = ViewportTransform::new(cam_right, Vec2::new(8.0, 7.5), 640, 360);
+
+    let (w1, h1, img_left) = renderer
+        .capture_stage(
+            &device,
+            &queue,
+            &RenderFrameInput {
+                viewport: &vp_left,
+                tilemap: &tilemap,
+                tileset: None,
+                sim: &sim,
+                registry: &registry,
+                style: &style,
+                lights: &lights,
+                water_zones: &water,
+                emitters: &[],
+                bursts: &[],
+                wind: &wind,
+                ui_roots: &[],
+                debug_mode: DebugViewMode::Final,
+                dt_sec: 1.0 / 60.0,
+                time_sec: 0.5,
+            },
+        )
+        .expect("capture_stage perspective left yaw");
+    let (w2, h2, img_right) = renderer
+        .capture_stage(
+            &device,
+            &queue,
+            &RenderFrameInput {
+                viewport: &vp_right,
+                tilemap: &tilemap,
+                tileset: None,
+                sim: &sim,
+                registry: &registry,
+                style: &style,
+                lights: &lights,
+                water_zones: &water,
+                emitters: &[],
+                bursts: &[],
+                wind: &wind,
+                ui_roots: &[],
+                debug_mode: DebugViewMode::Final,
+                dt_sec: 1.0 / 60.0,
+                time_sec: 0.5,
+            },
+        )
+        .expect("capture_stage perspective right yaw");
+    assert_eq!((w1, h1), (322, 182));
+    assert_eq!((w2, h2), (322, 182));
+    assert_ne!(
+        img_left, img_right,
+        "different 3D camera yaw angles must render distinct perspective projections"
+    );
 }

@@ -1,13 +1,16 @@
 pub mod atlas_gpu;
 pub mod gbuffer;
 pub mod gpu_particles;
+pub mod mesh_3d;
 pub mod native_ui;
 pub mod pass_canopy;
+pub mod pass_hd2d;
 pub mod pass_lighting;
 pub mod pass_present;
 pub mod pass_relief;
 pub mod pass_water_ssr;
 pub mod picking;
+pub mod vox_loader;
 
 use std::time::Instant;
 
@@ -22,13 +25,19 @@ pub use gbuffer::{
     pack_entity_id, unpack_entity_id, DebugViewMode, StageGBuffer, LAYER_TAG_BODY,
     LAYER_TAG_CANOPY, LAYER_TAG_DECAL, LAYER_TAG_GROUND,
 };
+pub use gbuffer::{with_semantic_outline, ENTITY_FLAG_SEMANTIC_OUTLINE};
 pub use gpu_particles::{GpuParticle25DPass, MAX_GPU_EMITTERS_25D, MAX_GPU_PARTICLES_25D};
+pub use mesh_3d::{
+    build_hd2d_material_layers, build_hd2d_scene_meshes, build_sakura_petals_mesh,
+    load_gltf_or_glb, sample_hd2d_ground_z, CpuMesh3D, MatLayer, Vertex3D,
+};
 pub use native_ui::{
     ComputedUiElement, FontAtlas, NativeUiPass, NineSliceStyle, PhysicalRect, RichTextSpan, UiNode,
     UiPointerResult, UiPresentationState, UiWidgetKind, BUILTIN_CJK_PIXEL_FONT_BYTES,
     BUILTIN_CJK_PIXEL_FONT_LICENSE, FONT_ATLAS_SIZE,
 };
 pub use pass_canopy::CanopyRevealPass;
+pub use pass_hd2d::{Hd2DPass, PlacedMesh3D};
 pub use pass_lighting::Lighting25DPass;
 pub use pass_present::StagePresentPass;
 pub use pass_relief::{FrameDrawBatch, ReliefGBufferPass, SpriteInstanceGpu};
@@ -36,6 +45,7 @@ pub use pass_water_ssr::{WaterSsrPass, MAX_WATER_ZONES};
 pub use picking::{
     create_offscreen_target, readback_rgba8_texture, DebugGpuPicker, GpuDebugPickResult,
 };
+pub use vox_loader::{load_vox_mesh, VoxLoadOptions, VoxModel, MAT_LAYER_VERTEX_COLOR};
 #[cfg(feature = "shader-validation")]
 pub use picking::validate_all_wgsl_shaders;
 
@@ -97,6 +107,7 @@ pub struct Renderer25D {
     pub pass_canopy: CanopyRevealPass,
     pub pass_lighting: Lighting25DPass,
     pub pass_water: WaterSsrPass,
+    pub pass_hd2d: Hd2DPass,
     pub pass_particles: GpuParticle25DPass,
     pub pass_present: StagePresentPass,
     pub pass_ui: NativeUiPass,
@@ -124,6 +135,7 @@ impl Renderer25D {
         let pass_canopy = CanopyRevealPass::new(device, &atlas.bind_group_layout);
         let pass_lighting = Lighting25DPass::new(device);
         let pass_water = WaterSsrPass::new(device);
+        let pass_hd2d = Hd2DPass::new(device, &atlas.bind_group_layout, &gbuf);
         let pass_particles = GpuParticle25DPass::new(device);
         let pass_present = StagePresentPass::new(device, target_format);
         let pass_ui = NativeUiPass::new(device, target_format)?;
@@ -142,6 +154,7 @@ impl Renderer25D {
             pass_canopy,
             pass_lighting,
             pass_water,
+            pass_hd2d,
             pass_particles,
             pass_present,
             pass_ui,
@@ -176,8 +189,28 @@ impl Renderer25D {
             let (sbg, rbg) = self.pass_particles.create_bind_groups(device, &self.gbuf);
             self.particles_sim_bg = sbg;
             self.particles_render_bg = rbg;
+            self.pass_hd2d.rebind_gbuffer(device, &self.gbuf);
             self.present_input_bg = self.pass_present.create_input_bind_group(device, &self.gbuf);
         }
+    }
+
+    /// Registers a `.glb` or `.gltf` 3D mesh for entities matching `asset_key` in `PerspectiveHd2D` mode.
+    pub fn register_gltf_mesh(
+        &mut self,
+        asset_key: impl Into<String>,
+        path: &std::path::Path,
+    ) -> EngineResult<()> {
+        self.pass_hd2d.register_gltf_mesh(asset_key, path)
+    }
+
+    /// Registers a MagicaVoxel `.vox` mesh for entities matching `asset_key` in `PerspectiveHd2D` mode.
+    pub fn register_vox_mesh(
+        &mut self,
+        asset_key: impl Into<String>,
+        path: &std::path::Path,
+        opts: &VoxLoadOptions,
+    ) -> EngineResult<()> {
+        self.pass_hd2d.register_vox_mesh(asset_key, path, opts)
     }
 
     /// Executes Passes 1–5 (Stage G-Buffer, Canopy Reveal, 2.5D Lighting, Water SSR/Bloom, GPU Particles).
@@ -192,70 +225,93 @@ impl Renderer25D {
         let t_total = Instant::now();
         let mut tel = FrameTelemetry::default();
 
-        let t1 = Instant::now();
-        let batch = FrameDrawBatch::build(
-            input.viewport,
-            input.tilemap,
-            input.tileset,
-            input.sim,
-            input.registry,
-            &self.atlas,
-        );
-        tel.relief_instances = batch.relief_instances.len() as u32;
-        tel.canopy_instances = batch.canopy_instances.len() as u32;
-        tel.culled_chunks = batch.culled_chunks;
+        if input.viewport.is_perspective_hd2d() {
+            let t_hd = Instant::now();
+            let (hd_draws, prim_count) = self.pass_hd2d.encode(
+                device,
+                queue,
+                encoder,
+                &self.gbuf,
+                &self.atlas,
+                input.viewport,
+                input.tilemap,
+                input.sim,
+                input.registry,
+                input.style,
+                input.lights,
+                input.water_zones,
+                &input.sim.active_ripples,
+                input.time_sec,
+            );
+            tel.draw_calls += hd_draws;
+            tel.relief_instances = prim_count;
+            tel.pass1_relief_ms = elapsed_ms(t_hd);
+        } else {
+            let t1 = Instant::now();
+            let batch = FrameDrawBatch::build(
+                input.viewport,
+                input.tilemap,
+                input.tileset,
+                input.sim,
+                input.registry,
+                &self.atlas,
+            );
+            tel.relief_instances = batch.relief_instances.len() as u32;
+            tel.canopy_instances = batch.canopy_instances.len() as u32;
+            tel.culled_chunks = batch.culled_chunks;
 
-        tel.draw_calls += self.pass_relief.encode(
-            device,
-            queue,
-            encoder,
-            &self.gbuf,
-            &self.atlas,
-            &batch.relief_instances,
-            batch.y_min,
-            batch.y_max,
-        );
-        tel.pass1_relief_ms = elapsed_ms(t1);
+            tel.draw_calls += self.pass_relief.encode(
+                device,
+                queue,
+                encoder,
+                &self.gbuf,
+                &self.atlas,
+                &batch.relief_instances,
+                batch.y_min,
+                batch.y_max,
+            );
+            tel.pass1_relief_ms = elapsed_ms(t1);
 
-        let t2 = Instant::now();
-        tel.draw_calls += self.pass_canopy.encode(
-            device,
-            queue,
-            encoder,
-            &self.gbuf,
-            &self.atlas,
-            &self.canopy_entity_id_bg,
-            &batch,
-        );
-        tel.pass2_canopy_ms = elapsed_ms(t2);
+            let t2 = Instant::now();
+            tel.draw_calls += self.pass_canopy.encode(
+                device,
+                queue,
+                encoder,
+                &self.gbuf,
+                &self.atlas,
+                &self.canopy_entity_id_bg,
+                &batch,
+            );
+            tel.pass2_canopy_ms = elapsed_ms(t2);
 
-        let t3 = Instant::now();
-        tel.draw_calls += self.pass_lighting.encode(
-            device,
-            queue,
-            encoder,
-            &self.gbuf,
-            &self.lighting_gbuf_bg,
-            input.viewport,
-            input.style,
-            input.lights,
-            input.time_sec,
-        );
-        tel.pass3_lighting_ms = elapsed_ms(t3);
+            let t3 = Instant::now();
+            tel.draw_calls += self.pass_lighting.encode(
+                device,
+                queue,
+                encoder,
+                &self.gbuf,
+                &self.lighting_gbuf_bg,
+                input.viewport,
+                input.style,
+                input.lights,
+                input.time_sec,
+            );
+            tel.pass3_lighting_ms = elapsed_ms(t3);
 
-        let t4 = Instant::now();
-        tel.draw_calls += self.pass_water.encode(
-            queue,
-            encoder,
-            &self.gbuf,
-            &self.water_input_bg,
-            input.viewport,
-            input.style,
-            input.water_zones,
-            &input.sim.active_ripples,
-            input.time_sec,
-        );
-        tel.pass4_water_ssr_ms = elapsed_ms(t4);
+            let t4 = Instant::now();
+            tel.draw_calls += self.pass_water.encode(
+                queue,
+                encoder,
+                &self.gbuf,
+                &self.water_input_bg,
+                input.viewport,
+                input.style,
+                input.water_zones,
+                &input.sim.active_ripples,
+                input.time_sec,
+            );
+            tel.pass4_water_ssr_ms = elapsed_ms(t4);
+        }
 
         let t5 = Instant::now();
         if !input.bursts.is_empty() {
@@ -279,7 +335,12 @@ impl Renderer25D {
         tel.active_gpu_particles = self.pass_particles.active_slot_count();
         tel.atlas_pages = self.atlas.page_count() as u32;
         tel.swatch_slots_used = self.atlas.swatch_count() as u32;
-        tel.vram_gbuffer_bytes = self.gbuf.vram_bytes();
+        tel.vram_gbuffer_bytes = self.gbuf.vram_bytes()
+            + if input.viewport.is_perspective_hd2d() {
+                self.pass_hd2d.vram_bytes()
+            } else {
+                0
+            };
         tel.vram_atlas_bytes = self.atlas.vram_bytes();
         tel.vram_particles_bytes = self.pass_particles.vram_bytes();
         tel.vram_font_bytes = self.pass_ui.vram_bytes();
@@ -474,3 +535,5 @@ impl Renderer25D {
 fn elapsed_ms(start: Instant) -> f32 {
     start.elapsed().as_secs_f32() * 1000.0
 }
+pub use pass_present::PresentFilterMode;
+pub use vox_loader::VoxAuditMetrics;

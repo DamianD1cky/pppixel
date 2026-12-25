@@ -45,8 +45,8 @@ pub use sim::{
     InputFrame, SavedEntityRecord, SimEntity, SimSaveSnapshot, SimWorld, UiIntent,
 };
 pub use spatial::{
-    compute_integer_present_fit, Camera25DConfig, IntegerPresentFit, SubpixelCameraState,
-    ViewportTransform, WorldPos25D, OVERSCAN_PX,
+    compute_integer_present_fit, Camera25DConfig, CameraProjection, IntegerPresentFit,
+    PerspectiveCameraMatrices, SubpixelCameraState, ViewportTransform, WorldPos25D, OVERSCAN_PX,
 };
 pub use style::{
     linear_rgb_to_oklab, linear_to_srgb_u8, oklab_distance_sq, parse_hex_rgb, srgb_to_oklab,
