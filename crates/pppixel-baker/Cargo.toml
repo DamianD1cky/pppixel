@@ -1,0 +1,21 @@
+[package]
+name = "pppixel-baker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+description = "Deterministic Tier 0/1/2 offline 2.5D pixel asset baker and PPPAK v3 packer for PPPixel V5"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+asefile.workspace = true
+glam.workspace = true
+image.workspace = true
+pppixel-core = { path = "../pppixel-core" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zstd.workspace = true

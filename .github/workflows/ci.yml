@@ -23,6 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            libudev-dev \
             libvulkan1 \
             mesa-vulkan-drivers \
             libx11-dev \
@@ -45,10 +46,46 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo check --workspace --all-targets
 
-      - name: Run full workspace tests (including headless wgpu, Luau 600-frame, vox compiler & studio parity)
+      - name: Clippy workspace with warnings denied
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Verify pppixel-player dependency boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree -p pppixel-player --no-default-features --depth 2)
+          echo "$TREE"
+          for forbidden in egui naga pppixel-baker pppixel-vox-compiler; do
+            if echo "$TREE" | grep -q "$forbidden"; then
+              echo "Forbidden dependency '$forbidden' found in pppixel-player!" >&2
+              exit 1
+            fi
+          done
+          GFX_TREE=$(cargo tree -p pppixel-gfx --depth 1)
+          if echo "$GFX_TREE" | grep -q "naga"; then
+            echo "Forbidden default dependency 'naga' found in pppixel-gfx!" >&2
+            exit 1
+          fi
+
+      - name: Check Linux gamepad feature compilation
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check -p pppixel-runtime --features gamepad && cargo check -p pppixel-player --features gamepad
+
+      - name: Run full workspace tests (V5 core, baker, 7-pass gfx, Luau stateless host, runtime, cli, studio)
         env:
           WGPU_BACKEND: vulkan
         run: cargo test --workspace -- --nocapture
+
+      - name: Verify WGSL shaders, ARPG strict-stateless parity, headless capture, and desktop bundle
+        env:
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo build -p pppixel-player
+          cargo run -p pppixel-cli --bin pppixel -- shaders validate
+          cargo run -p pppixel-cli --bin pppixel -- sim verify templates/arpg_harbor_slice --frames 120 --strict-stateless
+          cargo run -p pppixel-cli --bin pppixel -- render capture templates/arpg_harbor_slice --layer composite --viewport 1280x720 --out target/ci_harbor_composite.png
+          cargo run -p pppixel-cli --bin pppixel -- build desktop templates/arpg_harbor_slice --out target/ci_harbor_dist --player-bin target/debug/pppixel-player
 
   cross-platform-check:
     name: Cross-Platform Compile Check (${{ matrix.os }})

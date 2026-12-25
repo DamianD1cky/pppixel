@@ -6,10 +6,18 @@ use pppixel_cli::daemon::run_daemon_blocking;
 use pppixel_cli::protocol::ApiEnvelope;
 
 fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!(
-            "PPPixel Local Creation Daemon (pppixeld) v3.0\n\
+            "PPPixel V5 Local Creation Daemon (pppixeld)\n\
              Usage: pppixeld [--project <dir>] [--port <u16>] [--no-prewarm]"
         );
         process::exit(0);

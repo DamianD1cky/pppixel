@@ -1,0 +1,114 @@
+{
+  "name": "harbor_dusk_v5",
+  "time_of_day": "dusk",
+  "day": {
+    "sun_dir": [
+      -0.45,
+      -0.52,
+      0.72
+    ],
+    "sun_color": [
+      1.0,
+      0.95,
+      0.86
+    ],
+    "sun_intensity": 1.05,
+    "ambient_color": [
+      0.46,
+      0.56,
+      0.72
+    ],
+    "ambient_intensity": 0.42,
+    "shadow_tint": [
+      0.22,
+      0.28,
+      0.42
+    ]
+  },
+  "dusk": {
+    "sun_dir": [
+      0.64,
+      -0.42,
+      0.64
+    ],
+    "sun_color": [
+      1.0,
+      0.64,
+      0.38
+    ],
+    "sun_intensity": 1.15,
+    "ambient_color": [
+      0.34,
+      0.38,
+      0.6
+    ],
+    "ambient_intensity": 0.36,
+    "shadow_tint": [
+      0.16,
+      0.16,
+      0.32
+    ]
+  },
+  "night": {
+    "sun_dir": [
+      -0.3,
+      -0.48,
+      0.82
+    ],
+    "sun_color": [
+      0.45,
+      0.58,
+      0.88
+    ],
+    "sun_intensity": 0.52,
+    "ambient_color": [
+      0.16,
+      0.22,
+      0.38
+    ],
+    "ambient_intensity": 0.28,
+    "shadow_tint": [
+      0.08,
+      0.1,
+      0.2
+    ]
+  },
+  "materials": {
+    "0": {
+      "name": "default",
+      "roughness": 0.75,
+      "specular_strength": 0.2,
+      "posterize_steps": 0,
+      "rim_strength": 0.28
+    },
+    "1": {
+      "name": "wood",
+      "roughness": 0.78,
+      "specular_strength": 0.16,
+      "posterize_steps": 0,
+      "rim_strength": 0.24
+    },
+    "2": {
+      "name": "stone",
+      "roughness": 0.88,
+      "specular_strength": 0.12,
+      "posterize_steps": 0,
+      "rim_strength": 0.22
+    },
+    "3": {
+      "name": "metal",
+      "roughness": 0.28,
+      "specular_strength": 0.72,
+      "posterize_steps": 0,
+      "rim_strength": 0.55
+    },
+    "4": {
+      "name": "foliage",
+      "roughness": 0.72,
+      "specular_strength": 0.18,
+      "posterize_steps": 0,
+      "rim_strength": 0.36
+    }
+  },
+  "vram_budget_mib": 512
+}

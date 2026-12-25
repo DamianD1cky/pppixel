@@ -1,0 +1,27 @@
+[package]
+name = "pppixel-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless 2.5D ARPG runtime engine, PPPAK v3 VFS, unified ProjectStore, and input collector"
+
+[features]
+default = []
+gamepad = ["dep:gilrs"]
+
+[dependencies]
+pppixel-core = { path = "../pppixel-core" }
+pppixel-gfx = { path = "../pppixel-gfx" }
+pppixel-script = { path = "../pppixel-script" }
+gilrs = { workspace = true, optional = true }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+zstd.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+gilrs = { workspace = true }

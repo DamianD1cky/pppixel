@@ -1,0 +1,73 @@
+{
+  "key": "harbor_tavern",
+  "canvas_width": 96,
+  "canvas_height": 88,
+  "pivot_px": [
+    48.0,
+    84.0
+  ],
+  "height_scale": 2.4,
+  "footprint_collider": {
+    "shape": "aabb",
+    "half_extents": [
+      1.45,
+      0.65
+    ]
+  },
+  "sockets": [
+    {
+      "name": "lantern_left",
+      "offset_px": [
+        -28.0,
+        -26.0
+      ],
+      "z_offset": 0.8
+    },
+    {
+      "name": "lantern_right",
+      "offset_px": [
+        28.0,
+        -26.0
+      ],
+      "z_offset": 0.8
+    }
+  ],
+  "bands": [
+    {
+      "name": "stone_plinth",
+      "x": 8,
+      "y": 64,
+      "width": 80,
+      "height": 20,
+      "base_h": 8,
+      "top_h": 60,
+      "material_id": 2,
+      "semantic_group": "stone",
+      "is_canopy": false
+    },
+    {
+      "name": "timber_facade",
+      "x": 10,
+      "y": 38,
+      "width": 76,
+      "height": 26,
+      "base_h": 60,
+      "top_h": 148,
+      "material_id": 1,
+      "semantic_group": "wood",
+      "is_canopy": false
+    },
+    {
+      "name": "gabled_roof_canopy",
+      "x": 2,
+      "y": 4,
+      "width": 92,
+      "height": 38,
+      "base_h": 148,
+      "top_h": 245,
+      "material_id": 1,
+      "semantic_group": "wood",
+      "is_canopy": true
+    }
+  ]
+}

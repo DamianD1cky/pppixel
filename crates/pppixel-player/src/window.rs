@@ -1,21 +1,17 @@
-use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use pppixel_core::{DebugView, World, FIXED_PHYSICS_DT};
-use pppixel_gfx::PixelRenderer;
-use pppixel_script::{
-    step_world_fixed, LuauRuntime, ScriptConfig, ScriptInput, DEFAULT_PLAYABLE_SCRIPT,
-};
+use pppixel_core::{EngineError, EngineResult, ErrorStage};
+use pppixel_gfx::{DebugViewMode, Renderer25D};
+use pppixel_runtime::{ActiveToast, InputCollector, RuntimeEngine, FIXED_DT_SEC};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::{load_world_from_source, LoadedProjectScene};
+use crate::PlayerLaunchConfig;
 
 struct GpuState {
     window: Arc<Window>,
@@ -23,115 +19,111 @@ struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    renderer: PixelRenderer,
-    backend_name: String,
+    renderer: Renderer25D,
 }
 
-struct NativePlayerApp {
-    source_path: PathBuf,
-    scene_override: Option<String>,
-    title: String,
-    scene_name: String,
-    world: World,
-    script_runtime: Option<LuauRuntime>,
-    script_error_logged: bool,
-    sim_accumulator: f32,
+struct PlayerApp {
+    launch: PlayerLaunchConfig,
+    engine: RuntimeEngine,
+    input: InputCollector,
     gpu: Option<GpuState>,
-    keys: HashSet<KeyCode>,
-    just_pressed: BTreeSet<String>,
+    accumulator_sec: f32,
     last_frame: Instant,
     fps_mark: Instant,
-    frames: u32,
-    init_error: Option<String>,
+    fps_frames: u32,
+    fatal_error: Option<String>,
 }
 
-impl NativePlayerApp {
-    fn new(source_path: PathBuf, scene_override: Option<String>, loaded: LoadedProjectScene) -> Self {
+impl PlayerApp {
+    fn new(launch: PlayerLaunchConfig, engine: RuntimeEngine) -> Self {
         let now = Instant::now();
-        let src = loaded
-            .script_source
-            .as_deref()
-            .unwrap_or(DEFAULT_PLAYABLE_SCRIPT);
-        let script_runtime = match LuauRuntime::from_source(src, ScriptConfig::default()) {
-            Ok(rt) => Some(rt),
-            Err(err) => {
-                eprintln!("Luau script initialization failed: {err}");
-                None
-            }
-        };
         Self {
-            source_path,
-            scene_override,
-            title: loaded.title,
-            scene_name: loaded.scene_name,
-            world: loaded.world,
-            script_runtime,
-            script_error_logged: false,
-            sim_accumulator: 0.0,
+            launch,
+            engine,
+            input: InputCollector::default(),
             gpu: None,
-            keys: HashSet::new(),
-            just_pressed: BTreeSet::new(),
+            accumulator_sec: 0.0,
             last_frame: now,
             fps_mark: now,
-            frames: 0,
-            init_error: None,
+            fps_frames: 0,
+            fatal_error: None,
         }
     }
 
-    fn init_gpu(&mut self, window: Arc<Window>) -> Result<(), String> {
+    fn init_gpu(&mut self, event_loop: &ActiveEventLoop) -> EngineResult<()> {
+        let title = self
+            .launch
+            .title_override
+            .clone()
+            .unwrap_or_else(|| format!("PPPixel 2.5D — {}", self.engine.project.project_name));
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(
+                self.launch.window_width,
+                self.launch.window_height,
+            ));
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|err| EngineError::Validation {
+                    stage: ErrorStage::Spatial,
+                    message: format!("failed to create native window: {err}"),
+                })?,
+        );
         let size = window.inner_size();
-        let width = size.width.max(320);
-        let height = size.height.max(180);
-
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance
-            .create_surface(Arc::clone(&window))
-            .map_err(|e| format!("Failed to create wgpu surface: {e}"))?;
+            .create_surface(window.clone())
+            .map_err(|err| EngineError::Validation {
+                stage: ErrorStage::Spatial,
+                message: format!("failed to create wgpu surface: {err}"),
+            })?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
-        .ok_or_else(|| "No compatible GPU adapter found".to_string())?;
-
-        let backend_name = format!("{:?}", adapter.get_info().backend);
+        .ok_or_else(|| EngineError::Validation {
+            stage: ErrorStage::Spatial,
+            message: "no compatible wgpu graphics adapter found".to_string(),
+        })?;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("pppixel_native_device"),
+                label: Some("pppixel-player.device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::default(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
         ))
-        .map_err(|e| format!("Failed to open GPU device: {e}"))?;
+        .map_err(|err| EngineError::Validation {
+            stage: ErrorStage::Spatial,
+            message: format!("failed to open wgpu device: {err}"),
+        })?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|fmt| fmt.is_srgb())
+            .find(wgpu::TextureFormat::is_srgb)
             .unwrap_or(caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width,
-            height,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
 
-        let renderer = PixelRenderer::new(
-            &device,
-            &queue,
-            format,
-            self.world.style.camera.virtual_resolution[0],
-            self.world.style.camera.virtual_resolution[1],
-        );
+        let mut renderer = Renderer25D::new(&device, &self.engine.scene.camera_config, format)?;
+        self.engine
+            .upload_assets_to_renderer(&device, &queue, &mut renderer)?;
+
         self.gpu = Some(GpuState {
             window,
             surface,
@@ -139,159 +131,84 @@ impl NativePlayerApp {
             queue,
             config,
             renderer,
-            backend_name,
         });
         Ok(())
     }
 
-    fn build_script_input(&mut self) -> ScriptInput {
-        let mut move_x = 0.0f32;
-        let mut move_z = 0.0f32;
-        if self.keys.contains(&KeyCode::KeyW) || self.keys.contains(&KeyCode::ArrowUp) {
-            move_z -= 1.0;
-        }
-        if self.keys.contains(&KeyCode::KeyS) || self.keys.contains(&KeyCode::ArrowDown) {
-            move_z += 1.0;
-        }
-        if self.keys.contains(&KeyCode::KeyA) || self.keys.contains(&KeyCode::ArrowLeft) {
-            move_x -= 1.0;
-        }
-        if self.keys.contains(&KeyCode::KeyD) || self.keys.contains(&KeyCode::ArrowRight) {
-            move_x += 1.0;
-        }
-        let keys_down = self
-            .keys
-            .iter()
-            .map(|k| format!("{k:?}"))
-            .collect::<BTreeSet<_>>();
-        let keys_just_pressed = std::mem::take(&mut self.just_pressed);
-        ScriptInput {
-            keys_down,
-            keys_just_pressed,
-            move_x,
-            move_z,
-            mouse_x: 0.0,
-            mouse_y: 0.0,
-        }
-    }
-
-    fn reload_scene(&mut self) {
-        match load_world_from_source(&self.source_path, self.scene_override.as_deref()) {
-            Ok(loaded) => {
-                self.title = loaded.title;
-                self.scene_name = loaded.scene_name;
-                let next_epoch = self.world.sim_epoch.wrapping_add(1);
-                self.world = loaded.world;
-                self.world.sim_epoch = next_epoch;
-                let src = loaded
-                    .script_source
-                    .as_deref()
-                    .unwrap_or(DEFAULT_PLAYABLE_SCRIPT);
-                self.script_runtime = match LuauRuntime::from_source(src, ScriptConfig::default()) {
-                    Ok(rt) => Some(rt),
-                    Err(err) => {
-                        eprintln!("Luau reload failed: {err}");
-                        None
-                    }
-                };
-                self.script_error_logged = false;
-                self.sim_accumulator = 0.0;
-            }
-            Err(err) => {
-                eprintln!("Reload failed: {err}");
-            }
-        }
-    }
-
-    fn render_frame(&mut self) {
+    fn tick_and_render(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        let frame_dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
         self.last_frame = now;
+        self.accumulator_sec += frame_dt;
 
-        self.sim_accumulator = (self.sim_accumulator + dt).min(FIXED_PHYSICS_DT * 4.0);
-        let mut input = self.build_script_input();
-        while self.sim_accumulator >= FIXED_PHYSICS_DT {
-            self.sim_accumulator -= FIXED_PHYSICS_DT;
-            if let Some(rt) = self.script_runtime.as_mut() {
-                if let Err(err) = step_world_fixed(&mut self.world, rt, &input) {
-                    if !self.script_error_logged {
-                        eprintln!("Luau runtime error: {err}");
-                        self.script_error_logged = true;
-                    }
-                    self.world.step(FIXED_PHYSICS_DT);
-                }
-            } else {
-                self.world.step(FIXED_PHYSICS_DT);
+        let (win_w, win_h) = match &self.gpu {
+            Some(g) => (g.config.width, g.config.height),
+            None => return,
+        };
+
+        let mut steps = 0;
+        while self.accumulator_sec >= FIXED_DT_SEC && steps < 4 {
+            let vp = self.engine.build_viewport(win_w, win_h);
+            let input_frame = self.input.build_frame(Some(&vp));
+            if let Err(err) = self.engine.step_fixed(&input_frame) {
+                tracing::error!(error_code = err.error_code(), error = %err, "simulation step error");
             }
-            input.keys_just_pressed.clear();
+            self.accumulator_sec -= FIXED_DT_SEC;
+            steps += 1;
+        }
+        if steps >= 4 && self.accumulator_sec > FIXED_DT_SEC {
+            self.accumulator_sec = FIXED_DT_SEC;
         }
 
-        let Some(gpu) = self.gpu.as_mut() else {
+        self.engine.rebuild_ui_nodes([win_w, win_h]);
+        let vp = self.engine.build_viewport(win_w, win_h);
+
+        let Some(gpu) = &mut self.gpu else {
             return;
         };
         let frame = match gpu.surface.get_current_texture() {
-            Ok(frame) => frame,
+            Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 gpu.surface.configure(&gpu.device, &gpu.config);
                 return;
             }
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                eprintln!("Fatal: GPU out of memory");
+            Err(err) => {
+                tracing::warn!(error = %err, "surface acquire skipped frame");
                 return;
             }
-            Err(_) => return,
         };
-
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        gpu.renderer.render(
+        let render_in = self.engine.build_render_input(&vp, frame_dt);
+        let telemetry = gpu.renderer.render_frame(
             &gpu.device,
             &gpu.queue,
             &view,
-            gpu.config.width,
-            gpu.config.height,
-            &self.world,
+            [gpu.config.width, gpu.config.height],
+            &render_in,
         );
+        self.engine.last_telemetry = telemetry;
         frame.present();
 
-        self.frames += 1;
-        let elapsed = (now - self.fps_mark).as_secs_f32();
-        if elapsed >= 0.6 {
-            let fps = (self.frames as f32 / elapsed).round() as u32;
+        self.fps_frames += 1;
+        if self.fps_mark.elapsed().as_secs_f32() >= 1.0 {
+            let fps = self.fps_frames as f32 / self.fps_mark.elapsed().as_secs_f32();
             gpu.window.set_title(&format!(
-                "PPPixel v3.0 · {} [{}] · {} FPS · {} · {}×{}px",
-                self.title,
-                self.scene_name,
-                fps,
-                gpu.backend_name,
-                self.world.settings.virtual_width,
-                self.world.settings.virtual_height
+                "PPPixel 2.5D — {} | {:.0} FPS | {:.2} ms",
+                self.engine.project.project_name, fps, self.engine.last_telemetry.total_cpu_ms
             ));
-            self.frames = 0;
-            self.fps_mark = now;
+            self.fps_frames = 0;
+            self.fps_mark = Instant::now();
         }
     }
 }
 
-impl ApplicationHandler for NativePlayerApp {
+impl ApplicationHandler for PlayerApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gpu.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes()
-            .with_title(format!("PPPixel v3.0 · {} [{}]", self.title, self.scene_name))
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
-        match event_loop.create_window(attrs) {
-            Ok(win) => {
-                let window = Arc::new(win);
-                if let Err(err) = self.init_gpu(window) {
-                    self.init_error = Some(err);
-                    event_loop.exit();
-                }
-            }
-            Err(err) => {
-                self.init_error = Some(format!("Failed to create native window: {err}"));
+        if self.gpu.is_none() {
+            if let Err(err) = self.init_gpu(event_loop) {
+                self.fatal_error = Some(err.to_string());
                 event_loop.exit();
             }
         }
@@ -306,90 +223,172 @@ impl ApplicationHandler for NativePlayerApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    if new_size.width > 0 && new_size.height > 0 {
-                        gpu.config.width = new_size.width;
-                        gpu.config.height = new_size.height;
-                        gpu.surface.configure(&gpu.device, &gpu.config);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.config.width = new_size.width.max(1);
+                    gpu.config.height = new_size.height.max(1);
+                    gpu.surface.configure(&gpu.device, &gpu.config);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input.set_mouse_phys(position.x as f32, position.y as f32);
+                if let Some(gpu) = &mut self.gpu {
+                    let res = gpu.renderer.pass_ui.presentation.handle_pointer(
+                        &gpu.renderer.last_ui_elements,
+                        position.x as i32,
+                        position.y as i32,
+                        false,
+                    );
+                    if let Some(intent) = res.intent {
+                        self.input.push_ui_intent(intent);
                     }
                 }
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. } => {
-                if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    match key_ev.state {
-                        ElementState::Pressed => {
-                            self.keys.insert(code);
-                            if !key_ev.repeat {
-                                self.just_pressed.insert(format!("{code:?}"));
-                                match code {
-                                    KeyCode::Escape => event_loop.exit(),
-                                    KeyCode::F1 => {
-                                        self.world.physics.show_colliders =
-                                            !self.world.physics.show_colliders;
-                                    }
-                                    KeyCode::F2 => {
-                                        self.world.settings.night =
-                                            if self.world.settings.night > 0.45 { 0.14 } else { 0.78 };
-                                    }
-                                    KeyCode::F3 => {
-                                        self.world.settings.debug_view =
-                                            match self.world.settings.debug_view {
-                                                DebugView::Lit => DebugView::Normals,
-                                                DebugView::Normals => DebugView::Depth,
-                                                DebugView::Depth => DebugView::Albedo,
-                                                DebugView::Albedo => DebugView::Wetness,
-                                                DebugView::Wetness => DebugView::Lit,
-                                            };
-                                    }
-                                    KeyCode::KeyR => self.reload_scene(),
-                                    _ => {}
-                                }
-                            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                let name = match button {
+                    MouseButton::Left => "MouseLeft",
+                    MouseButton::Right => "MouseRight",
+                    MouseButton::Middle => "MouseMiddle",
+                    _ => "MouseOther",
+                };
+                if button == MouseButton::Left {
+                    if let (Some([mx, my]), Some(gpu)) = (self.input.mouse_phys(), &mut self.gpu) {
+                        let res = gpu.renderer.pass_ui.presentation.handle_pointer(
+                            &gpu.renderer.last_ui_elements,
+                            mx as i32,
+                            my as i32,
+                            pressed,
+                        );
+                        if let Some(intent) = res.intent {
+                            self.input.push_ui_intent(intent);
                         }
-                        ElementState::Released => {
-                            self.keys.remove(&code);
+                        if res.consumed {
+                            if !pressed {
+                                self.input.set_mouse_button(name, false);
+                            }
+                            return;
                         }
                     }
                 }
+                self.input.set_mouse_button(name, pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) * 0.05,
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => -(y * 28.0) as i32,
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => -(pos.y as i32),
                 };
-                if dy.abs() > 1e-4 {
-                    let factor = if dy > 0.0 { 1.08 } else { 0.92 };
-                    self.world.camera.zoom = (self.world.camera.zoom * factor).clamp(0.45, 3.0);
+                if dy != 0 {
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.renderer
+                            .pass_ui
+                            .presentation
+                            .scroll_by(&gpu.renderer.last_ui_elements, dy);
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if pressed {
+                        match code {
+                            KeyCode::F1 => self.engine.debug_mode = DebugViewMode::Final,
+                            KeyCode::F2 => self.engine.debug_mode = DebugViewMode::Albedo,
+                            KeyCode::F3 => self.engine.debug_mode = DebugViewMode::Normal,
+                            KeyCode::F4 => self.engine.debug_mode = DebugViewMode::Height,
+                            KeyCode::F5 => {
+                                match self.engine.save_slot("quicksave") {
+                                    Ok(path) => {
+                                        tracing::info!(path = %path.display(), "quicksave written");
+                                        self.engine.ui_state.toast = Some(ActiveToast {
+                                            text: "快速存档已保存 (quicksave)".to_string(),
+                                            remaining_sec: 2.2,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(error = %err, "quicksave failed");
+                                        self.engine.ui_state.toast = Some(ActiveToast {
+                                            text: format!("存档失败: {err}"),
+                                            remaining_sec: 3.0,
+                                        });
+                                    }
+                                }
+                            }
+                            KeyCode::F6 => self.engine.debug_mode = DebugViewMode::Canopy,
+                            KeyCode::F7 => self.engine.debug_mode = DebugViewMode::EntityId,
+                            KeyCode::F8 => self.engine.debug_mode = DebugViewMode::Lighting,
+                            KeyCode::F9 => {
+                                match self.engine.load_slot("quicksave") {
+                                    Ok(()) => {
+                                        tracing::info!("quicksave loaded");
+                                        self.engine.ui_state.toast = Some(ActiveToast {
+                                            text: "已读取快速存档 (quicksave)".to_string(),
+                                            remaining_sec: 2.2,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(error = %err, "quickload failed");
+                                        self.engine.ui_state.toast = Some(ActiveToast {
+                                            text: format!("读档失败: {err}"),
+                                            remaining_sec: 3.0,
+                                        });
+                                    }
+                                }
+                            }
+                            KeyCode::Tab => {
+                                if let Some(gpu) = &mut self.gpu {
+                                    gpu.renderer
+                                        .pass_ui
+                                        .presentation
+                                        .cycle_focus(&gpu.renderer.last_ui_elements, 1);
+                                }
+                            }
+                            KeyCode::Enter | KeyCode::NumpadEnter => {
+                                if let Some(gpu) = &mut self.gpu {
+                                    if let Some(intent) = gpu
+                                        .renderer
+                                        .pass_ui
+                                        .presentation
+                                        .activate_focused(&gpu.renderer.last_ui_elements)
+                                    {
+                                        self.input.push_ui_intent(intent);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.input.set_key(&format!("{code:?}"), pressed);
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.render_frame();
+                self.tick_and_render();
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
             }
             _ => {}
         }
     }
-
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = self.gpu.as_ref() {
-            gpu.window.request_redraw();
-        }
-    }
 }
 
-pub fn run_native_player(source_path: &Path, scene_override: Option<&str>) -> Result<(), String> {
-    let loaded = load_world_from_source(source_path, scene_override)?;
-    let event_loop = EventLoop::new().map_err(|e| format!("Failed to create event loop: {e}"))?;
+pub fn run_native_window(launch: PlayerLaunchConfig, engine: RuntimeEngine) -> EngineResult<()> {
+    let event_loop = EventLoop::new().map_err(|err| EngineError::Validation {
+        stage: ErrorStage::Spatial,
+        message: format!("failed to initialize winit event loop: {err}"),
+    })?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = NativePlayerApp::new(
-        source_path.to_path_buf(),
-        scene_override.map(str::to_string),
-        loaded,
-    );
+    let mut app = PlayerApp::new(launch, engine);
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("Native player loop exited with error: {e}"))?;
-    if let Some(err) = app.init_error {
-        return Err(err);
+        .map_err(|err| EngineError::Validation {
+            stage: ErrorStage::Spatial,
+            message: format!("window event loop error: {err}"),
+        })?;
+    if let Some(msg) = app.fatal_error {
+        return Err(EngineError::Validation {
+            stage: ErrorStage::Spatial,
+            message: msg,
+        });
     }
     Ok(())
 }

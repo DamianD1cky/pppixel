@@ -2,10 +2,11 @@
 resolver = "2"
 members = [
     "crates/pppixel-core",
+    "crates/pppixel-baker",
     "crates/pppixel-gfx",
     "crates/pppixel-script",
+    "crates/pppixel-runtime",
     "crates/pppixel-player",
-    "crates/pppixel-vox-compiler",
     "crates/pppixel-cli",
     "crates/pppixel-studio",
 ]
@@ -13,19 +14,30 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/DamianD1cky/pppixel"
-description = "AI-Agent Native Pure Rust (wgpu + Compute Voxel GI + Luau + egui) High-Precision Voxel-to-2D-Pixel Game Engine"
-keywords = ["gamedev", "voxel", "pixel-art", "wgpu", "luau"]
+description = "AI-Agent Native Pure Rust (wgpu + Luau) High-Precision 2D/2.5D Pixel ARPG Game Engine"
+keywords = ["gamedev", "2d", "2.5d", "pixel-art", "wgpu", "luau", "arpg"]
 categories = ["game-engines", "graphics", "rendering"]
 
 [workspace.dependencies]
+asefile = "0.3"
 bytemuck = { version = "1.21", features = ["derive"] }
+fontdue = "0.9"
+gilrs = "0.11"
 glam = { version = "0.29", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+slotmap = { version = "1.1", features = ["serde"] }
+taffy = "0.7"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 wgpu = "24.0"
+zstd = "0.13"
 
 [profile.release]
 opt-level = "s"

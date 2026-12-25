@@ -2,6 +2,7 @@
 name = "pppixel-studio"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
@@ -19,18 +20,20 @@ path = "src/main.rs"
 
 [dependencies]
 egui = "0.31"
-egui-phosphor = "0.9"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
 glam = { workspace = true }
 notify = "7"
 pollster = "0.4"
+pppixel-baker = { path = "../pppixel-baker" }
+pppixel-cli = { path = "../pppixel-cli" }
 pppixel-core = { path = "../pppixel-core" }
-pppixel-gfx = { path = "../pppixel-gfx" }
-pppixel-player = { path = "../pppixel-player" }
+pppixel-gfx = { path = "../pppixel-gfx", features = ["shader-validation"] }
+pppixel-runtime = { path = "../pppixel-runtime" }
 pppixel-script = { path = "../pppixel-script" }
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "common-controls-v6"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 wgpu = { workspace = true }
 winit = "0.30"

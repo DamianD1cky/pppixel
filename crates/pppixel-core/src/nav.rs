@@ -1,120 +1,156 @@
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use crate::TileMap;
+use crate::tilemap::{MultiLayerTileMap, TileRuntimeDelta};
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct Node {
-    f: i32,
-    g: i32,
-    idx: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenNode {
+    f_cost: u32,
+    g_cost: u32,
+    tx: i32,
+    ty: i32,
 }
 
-impl Ord for Node {
+impl Ord for OpenNode {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.f.cmp(&self.f).then_with(|| other.g.cmp(&self.g))
+        other
+            .f_cost
+            .cmp(&self.f_cost)
+            .then_with(|| other.g_cost.cmp(&self.g_cost))
+            .then_with(|| self.ty.cmp(&other.ty))
+            .then_with(|| self.tx.cmp(&other.tx))
     }
 }
 
-impl PartialOrd for Node {
+impl PartialOrd for OpenNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-pub fn is_walkable(tm: &TileMap, gx: i32, gy: i32) -> bool {
-    if let Some(idx) = tm.index(gx, gy) {
-        let t = tm.tiles[idx];
-        // Walkable: stone(1), grass(2), wood(3), sand(7). Blocked: empty(0), water(4), wall(5), lava(6)
-        matches!(t, 1 | 2 | 3 | 7)
-    } else {
-        false
-    }
+#[inline]
+fn octile_heuristic(ax: i32, ay: i32, bx: i32, by: i32) -> u32 {
+    let dx = ax.abs_diff(bx);
+    let dy = ay.abs_diff(by);
+    let diag = dx.min(dy);
+    let straight = dx.max(dy) - diag;
+    diag.saturating_mul(141)
+        .saturating_add(straight.saturating_mul(100))
 }
 
-/// 2.5D A* pathfinder respecting water/lava/walls and elevation step delta <= max_step
-pub fn find_path_25d(tm: &TileMap, start: [f32; 2], goal: [f32; 2], max_step: u8) -> Vec<[f32; 3]> {
-    let sx = start[0].floor() as i32;
-    let sy = start[1].floor() as i32;
-    let gx = goal[0].floor() as i32;
-    let gy = goal[1].floor() as i32;
-
-    let (Some(start_idx), Some(goal_idx)) = (tm.index(sx, sy), tm.index(gx, gy)) else {
-        return Vec::new();
-    };
-    if !is_walkable(tm, sx, sy) || !is_walkable(tm, gx, gy) {
-        return Vec::new();
+/// Deterministic 8-way corner-cutting-free A* using data-driven `MultiLayerTileMap` move costs,
+/// elevation step limit (`max_step_z`), runtime deltas, and dynamic obstacles.
+pub fn find_path_25d(
+    tilemap: &MultiLayerTileMap,
+    start: (i32, i32),
+    goal: (i32, i32),
+    max_step_z: f32,
+    delta: Option<&TileRuntimeDelta>,
+    dynamic_obstacles: Option<&BTreeSet<(i32, i32)>>,
+    max_expansions: usize,
+) -> Option<Vec<(i32, i32)>> {
+    if !tilemap.in_bounds(start.0, start.1) {
+        return None;
     }
-    if start_idx == goal_idx {
-        let y = tm.get_height_world(sx as f32 + 0.5, sy as f32 + 0.5);
-        return vec![[sx as f32 + 0.5, y, sy as f32 + 0.5]];
+    if start == goal {
+        tilemap.move_cost(start.0, start.1, delta, dynamic_obstacles)?;
+        return Some(vec![start]);
     }
+    tilemap.move_cost(goal.0, goal.1, delta, dynamic_obstacles)?;
 
-    let total = (tm.width * tm.height) as usize;
-    let mut g_score = vec![i32::MAX; total];
-    let mut came_from = vec![usize::MAX; total];
     let mut open = BinaryHeap::new();
+    let mut g_score: BTreeMap<(i32, i32), u32> = BTreeMap::new();
+    let mut came_from: BTreeMap<(i32, i32), (i32, i32)> = BTreeMap::new();
 
-    let heur = |ax: i32, ay: i32| ((ax - gx).abs() + (ay - gy).abs()) * 10;
-    g_score[start_idx] = 0;
-    open.push(Node { f: heur(sx, sy), g: 0, idx: start_idx });
+    g_score.insert(start, 0);
+    open.push(OpenNode {
+        f_cost: octile_heuristic(start.0, start.1, goal.0, goal.1),
+        g_cost: 0,
+        tx: start.0,
+        ty: start.1,
+    });
 
-    let dirs = [(1, 0, 10), (-1, 0, 10), (0, 1, 10), (0, -1, 10), (1, 1, 14), (-1, 1, 14), (1, -1, 14), (-1, -1, 14)];
+    const DIRS: [(i32, i32, u32); 8] = [
+        (1, 0, 100),
+        (-1, 0, 100),
+        (0, 1, 100),
+        (0, -1, 100),
+        (1, 1, 141),
+        (-1, 1, 141),
+        (1, -1, 141),
+        (-1, -1, 141),
+    ];
 
+    let mut expansions = 0usize;
     while let Some(cur) = open.pop() {
-        if cur.idx == goal_idx {
-            break;
+        let cur_pos = (cur.tx, cur.ty);
+        if cur_pos == goal {
+            let mut path = vec![goal];
+            let mut node = goal;
+            while let Some(&prev) = came_from.get(&node) {
+                path.push(prev);
+                node = prev;
+            }
+            path.reverse();
+            return Some(path);
         }
-        if cur.g > g_score[cur.idx] {
-            continue;
+        if let Some(&best_g) = g_score.get(&cur_pos) {
+            if cur.g_cost > best_g {
+                continue;
+            }
         }
-        let cx = (cur.idx as u32 % tm.width) as i32;
-        let cy = (cur.idx as u32 / tm.width) as i32;
-        let ch = tm.heights[cur.idx];
+        expansions += 1;
+        if expansions > max_expansions.max(1) {
+            return None;
+        }
 
-        for (dx, dy, cost) in dirs {
-            let nx = cx + dx;
-            let ny = cy + dy;
-            if !is_walkable(tm, nx, ny) {
+        let cur_z = tilemap.get_elevation(cur.tx, cur.ty);
+        for &(dx, dy, base_mult) in &DIRS {
+            let (Some(nx), Some(ny)) = (cur.tx.checked_add(dx), cur.ty.checked_add(dy)) else {
                 continue;
-            }
-            // Prevent diagonal corner cutting through blocked cells
-            if dx != 0 && dy != 0 && (!is_walkable(tm, cx + dx, cy) || !is_walkable(tm, cx, cy + dy)) {
-                continue;
-            }
-            let nidx = match tm.index(nx, ny) {
-                Some(i) => i,
-                None => continue,
             };
-            let nh = tm.heights[nidx];
-            if ch.abs_diff(nh) > max_step {
+            let Some(tile_cost) = tilemap.move_cost(nx, ny, delta, dynamic_obstacles) else {
+                continue;
+            };
+            let next_z = tilemap.get_elevation(nx, ny);
+            if (next_z - cur_z).abs() > max_step_z {
                 continue;
             }
-            let tentative = cur.g + cost + (ch.abs_diff(nh) as i32) * 4;
-            if tentative < g_score[nidx] {
-                came_from[nidx] = cur.idx;
-                g_score[nidx] = tentative;
-                open.push(Node { f: tentative + heur(nx, ny), g: tentative, idx: nidx });
+            // Prevent diagonal corner cutting across blocked or cliff-separated orthogonal neighbors.
+            if dx != 0 && dy != 0 {
+                if tilemap
+                    .move_cost(nx, cur.ty, delta, dynamic_obstacles)
+                    .is_none()
+                    || tilemap
+                        .move_cost(cur.tx, ny, delta, dynamic_obstacles)
+                        .is_none()
+                {
+                    continue;
+                }
+                let flank_x_z = tilemap.get_elevation(nx, cur.ty);
+                let flank_y_z = tilemap.get_elevation(cur.tx, ny);
+                if (flank_x_z - cur_z).abs() > max_step_z
+                    || (flank_x_z - next_z).abs() > max_step_z
+                    || (flank_y_z - cur_z).abs() > max_step_z
+                    || (flank_y_z - next_z).abs() > max_step_z
+                {
+                    continue;
+                }
+            }
+            let step_cost = (base_mult * tile_cost as u32) / 100;
+            let tentative_g = cur.g_cost.saturating_add(step_cost.max(1));
+            if g_score.get(&(nx, ny)).is_none_or(|&old| tentative_g < old) {
+                g_score.insert((nx, ny), tentative_g);
+                came_from.insert((nx, ny), cur_pos);
+                let f_cost = tentative_g.saturating_add(octile_heuristic(nx, ny, goal.0, goal.1));
+                open.push(OpenNode {
+                    f_cost,
+                    g_cost: tentative_g,
+                    tx: nx,
+                    ty: ny,
+                });
             }
         }
     }
-
-    if came_from[goal_idx] == usize::MAX {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    let mut cur = goal_idx;
-    while cur != usize::MAX {
-        let px = (cur as u32 % tm.width) as f32 + 0.5;
-        let pz = (cur as u32 / tm.width) as f32 + 0.5;
-        let py = tm.get_height_world(px, pz);
-        out.push([px, py, pz]);
-        if cur == start_idx {
-            break;
-        }
-        cur = came_from[cur];
-    }
-    out.reverse();
-    out
+    None
 }

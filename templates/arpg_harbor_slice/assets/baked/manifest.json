@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "baker_version": "0.5.0-v5",
+  "total_vram_bytes": 1835008,
+  "entries": {
+    "dock_crate": {
+      "key": "dock_crate",
+      "tier": 0,
+      "source_path": "assets/sources/dock_crate.png",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "2970e29acbfc9947ccd328e4676213089c53fbbd3b1445faf4dd815f8dae0be7",
+      "atlas_page": 0,
+      "vram_bytes": 4032
+    },
+    "harbor_lantern": {
+      "key": "harbor_lantern",
+      "tier": 0,
+      "source_path": "assets/sources/harbor_lantern.png",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "084882fce28ca4d13d450790afc6c39f475fa1314da8b1151867e9c4171c4057",
+      "atlas_page": 0,
+      "vram_bytes": 5040
+    },
+    "harbor_oak": {
+      "key": "harbor_oak",
+      "tier": 2,
+      "source_path": "assets/sources/harbor_oak.blueprint.json",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "b60280ec65418a7f36ef5948f58ba4e927b1f652544eed082cd8af9ba4349007",
+      "atlas_page": 0,
+      "vram_bytes": 64512
+    },
+    "harbor_tavern": {
+      "key": "harbor_tavern",
+      "tier": 2,
+      "source_path": "assets/sources/harbor_tavern.blueprint.json",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "ee6439077646336e059da56bee03163b4777b2d5e67d4fb31d33ef8bea951823",
+      "atlas_page": 0,
+      "vram_bytes": 118272
+    },
+    "harbor_tiles": {
+      "key": "harbor_tiles",
+      "tier": 0,
+      "source_path": "assets/sources/harbor_tiles.png",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "d9e721a3f7ec9cd28c24065761145a2e558c60755b1c57c668cc7972b5679792",
+      "atlas_page": 0,
+      "vram_bytes": 28672
+    },
+    "knight": {
+      "key": "knight",
+      "tier": 1,
+      "source_path": "assets/sources/knight.aseprite",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "9fd6f6100bea9d36d30bf062dca0ce1398ff253e05a8694638d71a79fc19bd79",
+      "atlas_page": 0,
+      "vram_bytes": 45696
+    },
+    "raider": {
+      "key": "raider",
+      "tier": 1,
+      "source_path": "assets/sources/raider.aseprite",
+      "output_path": "assets/baked/bundle.json",
+      "content_sha256": "3d38c4a8609ab30ccea9cbcf0bae934e747ab1b0f16974b21add7fb39b03d864",
+      "atlas_page": 0,
+      "vram_bytes": 45696
+    }
+  }
+}

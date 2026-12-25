@@ -1,105 +1,205 @@
-use std::io::Cursor;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
 
-use pppixel_core::{sha256_hex, DebugView, World, FIXED_PHYSICS_DT};
-use pppixel_gfx::PixelRenderer;
-use pppixel_script::{step_world_fixed, LuauRuntime, ScriptConfig, ScriptInput};
+use image::RgbaImage;
+use pppixel_core::{sha256_hex, MAX_SWATCH_SLOTS};
+use pppixel_gfx::{DebugViewMode, FrameTelemetry, Renderer25D};
+use pppixel_runtime::RuntimeEngine;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::CliFailure;
 
+const VRAM_BUDGET_BYTES: f32 = 512.0 * 1024.0 * 1024.0;
+const WATCHDOG_BUDGET_US: u64 = 8_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CaptureMode {
-    Beauty,
-    Turntable,
-    Guide,
-    Debug,
+pub enum CaptureLayer {
+    Stage,
+    Ui,
+    Composite,
 }
 
-impl CaptureMode {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "beauty" | "default" => Some(Self::Beauty),
-            "turntable" => Some(Self::Turntable),
-            "guide" => Some(Self::Guide),
-            "debug" => Some(Self::Debug),
-            _ => None,
+impl CaptureLayer {
+    pub fn parse(raw: &str) -> Result<Self, CliFailure> {
+        match raw.to_ascii_lowercase().as_str() {
+            "stage" => Ok(Self::Stage),
+            "ui" => Ok(Self::Ui),
+            "composite" => Ok(Self::Composite),
+            _ => Err(CliFailure::usage(
+                "render capture",
+                format!("invalid --layer '{raw}' (expected stage | ui | composite)"),
+            )),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CaptureOptions {
-    pub mode: CaptureMode,
-    pub debug_view: DebugView,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub disable_gi: bool,
-    pub frames: u32,
-    pub seed: u64,
-    pub script_source: Option<String>,
-}
-
-impl Default for CaptureOptions {
-    fn default() -> Self {
-        Self {
-            mode: CaptureMode::Beauty,
-            debug_view: DebugView::Lit,
-            width: None,
-            height: None,
-            disable_gi: false,
-            frames: 0,
-            seed: 1,
-            script_source: None,
-        }
+pub fn parse_debug_mode(raw: &str) -> Result<DebugViewMode, CliFailure> {
+    match raw.to_ascii_lowercase().as_str() {
+        "final" => Ok(DebugViewMode::Final),
+        "albedo" => Ok(DebugViewMode::Albedo),
+        "normal" => Ok(DebugViewMode::Normal),
+        "height" => Ok(DebugViewMode::Height),
+        "canopy" => Ok(DebugViewMode::Canopy),
+        "id" | "entity_id" => Ok(DebugViewMode::EntityId),
+        "lighting" => Ok(DebugViewMode::Lighting),
+        _ => Err(CliFailure::usage(
+            "render capture",
+            format!(
+                "invalid --debug '{raw}' (expected final | albedo | normal | height | canopy | id | lighting)"
+            ),
+        )),
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CaptureOutput {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-    pub png_bytes: Vec<u8>,
-    pub pixel_sha256: String,
-    pub backend: String,
-    pub render_ms: f64,
-    pub draw_calls: u32,
+/// Parses either a single debug mode or a comma-separated list (e.g. `normal,height,id`).
+pub fn parse_debug_modes(raw: &str) -> Result<Vec<DebugViewMode>, CliFailure> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(parse_debug_mode(trimmed)?);
+    }
+    if out.is_empty() {
+        return Err(CliFailure::usage(
+            "render capture",
+            "empty --debug list; expected final|albedo|normal|height|canopy|id|lighting",
+        ));
+    }
+    Ok(out)
+}
+
+pub fn debug_mode_suffix(mode: DebugViewMode) -> &'static str {
+    match mode {
+        DebugViewMode::Final => "final",
+        DebugViewMode::Albedo => "albedo",
+        DebugViewMode::Normal => "normal",
+        DebugViewMode::Height => "height",
+        DebugViewMode::Canopy => "canopy",
+        DebugViewMode::EntityId => "id",
+        DebugViewMode::Lighting => "lighting",
+    }
+}
+
+pub fn derive_multi_debug_out_path(base: &Path, mode: DebugViewMode) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("capture");
+    let ext = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png");
+    base.with_file_name(format!("{stem}_{}.{ext}", debug_mode_suffix(mode)))
+}
+pub fn parse_viewport(raw: &str) -> Result<[u32; 2], CliFailure> {
+    let (w_s, h_s) = raw.split_once('x').or_else(|| raw.split_once('X')).ok_or_else(|| {
+        CliFailure::usage(
+            "render capture",
+            format!("invalid --viewport '{raw}' (expected WxH like 1280x720)"),
+        )
+    })?;
+    let w: u32 = w_s.parse().map_err(|_| {
+        CliFailure::usage("render capture", format!("invalid viewport width '{w_s}'"))
+    })?;
+    let h: u32 = h_s.parse().map_err(|_| {
+        CliFailure::usage("render capture", format!("invalid viewport height '{h_s}'"))
+    })?;
+    if w < 64 || h < 64 || w > 8192 || h > 8192 {
+        return Err(CliFailure::usage(
+            "render capture",
+            format!("viewport {w}x{h} out of supported range 64..=8192"),
+        ));
+    }
+    Ok([w, h])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HeadlessBackendInfo {
-    pub backend_label: String,
+pub struct TelemetrySummary {
+    pub total_cpu_ms: f32,
+    pub pass1_relief_ms: f32,
+    pub pass2_canopy_ms: f32,
+    pub pass3_lighting_ms: f32,
+    pub pass4_water_ssr_ms: f32,
+    pub pass5_particles_ms: f32,
+    pub pass6_present_ms: f32,
+    pub pass7_ui_ms: f32,
+    pub draw_calls: u32,
+    pub relief_instances: u32,
+    pub canopy_instances: u32,
+    pub active_particles: u32,
+    pub atlas_pages: u32,
+    pub swatch_slots_used: u32,
+    pub swatch_utilization: f32,
+    pub total_vram_bytes: u64,
+    pub vram_budget_ratio: f32,
+    pub script_step_us: u64,
+    pub watchdog_headroom_us: u64,
+}
+
+impl TelemetrySummary {
+    pub fn from_telemetry(t: &FrameTelemetry, script_step_us: u64) -> Self {
+        let vram = t.total_vram_bytes();
+        Self {
+            total_cpu_ms: t.total_cpu_ms,
+            pass1_relief_ms: t.pass1_relief_ms,
+            pass2_canopy_ms: t.pass2_canopy_ms,
+            pass3_lighting_ms: t.pass3_lighting_ms,
+            pass4_water_ssr_ms: t.pass4_water_ssr_ms,
+            pass5_particles_ms: t.pass5_particles_ms,
+            pass6_present_ms: t.pass6_present_ms,
+            pass7_ui_ms: t.pass7_ui_ms,
+            draw_calls: t.draw_calls,
+            relief_instances: t.relief_instances,
+            canopy_instances: t.canopy_instances,
+            active_particles: t.active_gpu_particles,
+            atlas_pages: t.atlas_pages,
+            swatch_slots_used: t.swatch_slots_used,
+            swatch_utilization: (t.swatch_slots_used as f32) / (MAX_SWATCH_SLOTS as f32),
+            total_vram_bytes: vram,
+            vram_budget_ratio: (vram as f32) / VRAM_BUDGET_BYTES,
+            script_step_us,
+            watchdog_headroom_us: WATCHDOG_BUDGET_US.saturating_sub(script_step_us),
+        }
+    }
+}
+
+impl From<&FrameTelemetry> for TelemetrySummary {
+    fn from(t: &FrameTelemetry) -> Self {
+        Self::from_telemetry(t, 0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureSummary {
+    pub out_path: String,
+    pub layer: CaptureLayer,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_sha256: String,
+    pub non_zero_pixels: usize,
+    pub backend: String,
+    pub adapter: String,
+    pub telemetry: TelemetrySummary,
+}
+
+pub struct HeadlessGpu {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub backend_name: String,
     pub adapter_name: String,
-    pub device_type: String,
-    pub is_software_fallback: bool,
 }
 
-pub struct HeadlessRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    renderer: PixelRenderer,
-    info: HeadlessBackendInfo,
-}
-
-impl HeadlessRenderer {
-    /// Initializes a headless `wgpu` device using explicit fallback chain:
-    /// Hardware GPU -> Software Fallback (Vulkan Lavapipe / SwiftShader / DX12 WARP) -> Exit 5.
-    pub fn new() -> Result<Self, CliFailure> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
-
-        let mut fallback_used = false;
+impl HeadlessGpu {
+    pub fn initialize() -> Result<Self, CliFailure> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
         }))
         .or_else(|| {
-            fallback_used = true;
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: None,
@@ -107,298 +207,149 @@ impl HeadlessRenderer {
             }))
         })
         .ok_or_else(|| {
-            CliFailure::render_unavailable(
-                "No hardware or software fallback wgpu adapter found (tried Hardware -> Lavapipe/SwiftShader/WARP).",
+            CliFailure::gpu(
+                "gpu.init",
+                "no compatible hardware or software wgpu adapter found",
             )
         })?;
-
-        let adapter_info = adapter.get_info();
-        if adapter_info.device_type == wgpu::DeviceType::Cpu {
-            fallback_used = true;
-        }
+        let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("pppixel_headless_device"),
+                label: Some("pppixel-cli.headless_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-                memory_hints: Default::default(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
         ))
-        .map_err(|e| {
-            CliFailure::render_unavailable(format!("Failed to request headless wgpu device: {e}"))
-        })?;
-
-        let renderer = PixelRenderer::new(
-            &device,
-            &queue,
-            wgpu::TextureFormat::Rgba8Unorm,
-            480,
-            270,
-        );
-        let backend_label = format!(
-            "{:?} ({}, {:?})",
-            adapter_info.backend, adapter_info.name, adapter_info.device_type
-        );
-        let info = HeadlessBackendInfo {
-            backend_label,
-            adapter_name: adapter_info.name,
-            device_type: format!("{:?}", adapter_info.device_type),
-            is_software_fallback: fallback_used,
-        };
-
+        .map_err(|err| CliFailure::gpu("gpu.init", format!("failed to request wgpu device: {err}")))?;
         Ok(Self {
             device,
             queue,
-            renderer,
-            info,
+            backend_name: format!("{:?}", info.backend),
+            adapter_name: info.name,
         })
     }
+}
 
-    pub fn backend_info(&self) -> &HeadlessBackendInfo {
-        &self.info
-    }
+pub fn render_capture_to_png(
+    gpu: &HeadlessGpu,
+    engine: &mut RuntimeEngine,
+    layer: CaptureLayer,
+    viewport_size: [u32; 2],
+    debug_mode: DebugViewMode,
+    script_step_us: u64,
+    out_path: &Path,
+) -> Result<CaptureSummary, CliFailure> {
+    engine.debug_mode = debug_mode;
+    engine.rebuild_ui_nodes(viewport_size);
+    let vp = engine.build_viewport(viewport_size[0], viewport_size[1]);
 
-    pub fn backend_label(&self) -> &str {
-        &self.info.backend_label
-    }
+    let mut renderer = Renderer25D::new(
+        &gpu.device,
+        &engine.scene.camera_config,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    )
+    .map_err(|e| CliFailure::from_engine("render capture", &e))?;
+    engine
+        .upload_assets_to_renderer(&gpu.device, &gpu.queue, &mut renderer)
+        .map_err(|e| CliFailure::from_engine("render capture", &e))?;
 
-    pub fn capture_world(
-        &mut self,
-        base_world: &World,
-        opts: &CaptureOptions,
-    ) -> Result<CaptureOutput, CliFailure> {
-        let t0 = Instant::now();
-        let mut world = base_world.clone();
-        let req_w = opts
-            .width
-            .unwrap_or(world.style.camera.virtual_resolution[0])
-            .clamp(64, 1920);
-        let req_h = opts
-            .height
-            .unwrap_or(world.style.camera.virtual_resolution[1])
-            .clamp(64, 1080);
-        world.style.camera.virtual_resolution = [req_w, req_h];
-        world.settings.virtual_width = req_w;
-        world.settings.virtual_height = req_h;
-        if opts.disable_gi {
-            world.style.voxel_gi.enabled = false;
+    let render_in = engine.build_render_input(&vp, 1.0 / 60.0);
+    let (w, h, rgba) = match layer {
+        CaptureLayer::Stage => renderer.capture_stage(&gpu.device, &gpu.queue, &render_in),
+        CaptureLayer::Ui => {
+            renderer.capture_ui(&gpu.device, &gpu.queue, viewport_size, Some(&vp), &engine.ui_roots)
         }
+        CaptureLayer::Composite => {
+            renderer.capture_composite(&gpu.device, &gpu.queue, viewport_size, &render_in)
+        }
+    }
+    .map_err(|e| CliFailure::from_engine("render capture", &e))?;
 
-        world.sim_epoch = opts.seed;
-        self.renderer
-            .reset_gpu_particles(&self.queue, opts.seed, opts.seed.wrapping_add(1));
+    let non_zero_pixels = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0)
+        .count();
+    let pixel_sha256 = sha256_hex(&rgba);
 
-        if opts.frames > 0 {
-            if let Some(ref script_src) = opts.script_source {
-                let mut rt = LuauRuntime::from_source(
-                    script_src,
-                    ScriptConfig {
-                        seed: opts.seed,
-                        ..ScriptConfig::default()
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| {
+                CliFailure::from_engine(
+                    "render capture",
+                    &pppixel_core::EngineError::Io {
+                        path: parent.to_path_buf(),
+                        source,
                     },
                 )
-                .map_err(|e| {
-                    CliFailure::sim_error(
-                        format!("Failed to initialize Luau script during capture: {e}"),
-                        "Fix script syntax or runtime error.",
-                    )
-                })?;
-                let init_out = rt.call_init(&world).map_err(|e| {
-                    CliFailure::sim_error(
-                        format!("Luau on_init failed during capture: {e}"),
-                        "Check on_init() in your scene script.",
-                    )
-                })?;
-                if !init_out.commands.is_empty() {
-                    world.apply_commands(&init_out.commands);
-                }
-                let input = ScriptInput::default();
-                for _ in 0..opts.frames {
-                    step_world_fixed(&mut world, &mut rt, &input).map_err(|e| {
-                        CliFailure::sim_error(
-                            format!("Luau on_fixed_update failed during capture: {e}"),
-                            "Check on_fixed_update() in your scene script.",
-                        )
-                    })?;
-                    self.renderer.step_gpu_sim_only(
-                        &self.device,
-                        &self.queue,
-                        &world,
-                        FIXED_PHYSICS_DT,
-                    );
-                }
-            } else {
-                for _ in 0..opts.frames {
-                    world.time += FIXED_PHYSICS_DT;
-                    world.step_fixed(FIXED_PHYSICS_DT);
-                    self.renderer.step_gpu_sim_only(
-                        &self.device,
-                        &self.queue,
-                        &world,
-                        FIXED_PHYSICS_DT,
-                    );
-                }
-            }
-        }
-
-        let (out_w, out_h, out_rgba, draw_calls) = match opts.mode {
-            CaptureMode::Beauty => {
-                let (w, h, rgba) = self
-                    .renderer
-                    .render_to_rgba(&self.device, &self.queue, &world)
-                    .map_err(CliFailure::render_unavailable)?;
-                (w, h, rgba, self.renderer.last_stats.draw_calls)
-            }
-            CaptureMode::Debug => {
-                world.settings.debug_view = opts.debug_view;
-                let (w, h, rgba) = self
-                    .renderer
-                    .render_to_rgba(&self.device, &self.queue, &world)
-                    .map_err(CliFailure::render_unavailable)?;
-                (w, h, rgba, self.renderer.last_stats.draw_calls)
-            }
-            CaptureMode::Turntable => {
-                let tile_w = req_w.min(240);
-                let tile_h = req_h.min(180);
-                world.style.camera.virtual_resolution = [tile_w, tile_h];
-                world.settings.virtual_width = tile_w;
-                world.settings.virtual_height = tile_h;
-                let cols = 4u32;
-                let rows = 2u32;
-                let sheet_w = tile_w * cols;
-                let sheet_h = tile_h * rows;
-                let mut sheet = vec![0u8; (sheet_w * sheet_h * 4) as usize];
-                let mut total_draws = 0u32;
-                for idx in 0..8u32 {
-                    world.camera.yaw_deg = (idx as f32) * 45.0;
-                    let (tw, th, tile_rgba) = self
-                        .renderer
-                        .render_to_rgba(&self.device, &self.queue, &world)
-                        .map_err(CliFailure::render_unavailable)?;
-                    total_draws += self.renderer.last_stats.draw_calls;
-                    blit_tile(&mut sheet, sheet_w, &tile_rgba, tw, th, (idx % cols) * tile_w, (idx / cols) * tile_h);
-                }
-                draw_scale_ruler_overlay(&mut sheet, sheet_w, sheet_h);
-                (sheet_w, sheet_h, sheet, total_draws)
-            }
-            CaptureMode::Guide => {
-                let tile_w = req_w.min(240);
-                let tile_h = req_h.min(180);
-                world.style.camera.virtual_resolution = [tile_w, tile_h];
-                world.settings.virtual_width = tile_w;
-                world.settings.virtual_height = tile_h;
-                world.settings.debug_view = DebugView::Normals;
-                // 6 canonical guide views: front, right, back, left, top, iso45
-                let views: [(f32, f32); 6] = [
-                    (0.0, 10.0),
-                    (90.0, 10.0),
-                    (180.0, 10.0),
-                    (270.0, 10.0),
-                    (0.0, 82.0),
-                    (45.0, 35.264),
-                ];
-                let cols = 3u32;
-                let rows = 2u32;
-                let sheet_w = tile_w * cols;
-                let sheet_h = tile_h * rows;
-                let mut sheet = vec![0u8; (sheet_w * sheet_h * 4) as usize];
-                let mut total_draws = 0u32;
-                for (idx, (yaw, pitch)) in views.into_iter().enumerate() {
-                    world.camera.yaw_deg = yaw;
-                    world.camera.elevation_deg = pitch;
-                    let (tw, th, tile_rgba) = self
-                        .renderer
-                        .render_to_rgba(&self.device, &self.queue, &world)
-                        .map_err(CliFailure::render_unavailable)?;
-                    total_draws += self.renderer.last_stats.draw_calls;
-                    let col = (idx as u32) % cols;
-                    let row = (idx as u32) / cols;
-                    blit_tile(&mut sheet, sheet_w, &tile_rgba, tw, th, col * tile_w, row * tile_h);
-                }
-                (sheet_w, sheet_h, sheet, total_draws)
-            }
-        };
-
-        let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let png_bytes = encode_rgba_to_png(out_w, out_h, &out_rgba)?;
-        let pixel_sha256 = sha256_hex(&out_rgba);
-
-        Ok(CaptureOutput {
-            width: out_w,
-            height: out_h,
-            rgba: out_rgba,
-            png_bytes,
-            pixel_sha256,
-            backend: self.info.backend_label.clone(),
-            render_ms,
-            draw_calls,
-        })
-    }
-}
-
-fn blit_tile(
-    dst: &mut [u8],
-    dst_w: u32,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    ox: u32,
-    oy: u32,
-) {
-    let row_bytes = (src_w as usize) * 4;
-    for y in 0..src_h {
-        let src_off = (y as usize) * row_bytes;
-        let dst_off = (((oy + y) * dst_w + ox) as usize) * 4;
-        if src_off + row_bytes <= src.len() && dst_off + row_bytes <= dst.len() {
-            dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+            })?;
         }
     }
+    let img = RgbaImage::from_raw(w, h, rgba).ok_or_else(|| {
+        CliFailure::gpu(
+            "render capture",
+            format!("captured buffer dimensions mismatch for {w}x{h}"),
+        )
+    })?;
+    img.save(out_path).map_err(|err| {
+        CliFailure::gpu(
+            "render capture",
+            format!("failed to save PNG '{}': {err}", out_path.display()),
+        )
+    })?;
+
+    Ok(CaptureSummary {
+        out_path: out_path.display().to_string(),
+        layer,
+        width: w,
+        height: h,
+        pixel_sha256,
+        non_zero_pixels,
+        backend: gpu.backend_name.clone(),
+        adapter: gpu.adapter_name.clone(),
+        telemetry: TelemetrySummary::from_telemetry(&renderer.last_telemetry, script_step_us),
+    })
 }
 
-/// Draws a crisp 1px character-scale reference bar on the left margin of turntable sheets.
-fn draw_scale_ruler_overlay(rgba: &mut [u8], w: u32, h: u32) {
-    if w < 12 || h < 32 {
-        return;
+/// Computes global luminance SSIM in `[0.0, 1.0]` between two same-sized RGBA images for
+/// cross-backend visual regression comparisons.
+pub fn compute_ssim_rgba(a: &RgbaImage, b: &RgbaImage) -> f32 {
+    if a.dimensions() != b.dimensions() || a.width() == 0 || a.height() == 0 {
+        return 0.0;
     }
-    let x_bar = 4u32;
-    let y_start = 8u32;
-    let y_end = h.saturating_sub(8);
-    for y in y_start..y_end {
-        let tick = (y - y_start) % 16 == 0;
-        let bar_w = if tick { 5 } else { 2 };
-        for dx in 0..bar_w {
-            let off = ((y * w + x_bar + dx) as usize) * 4;
-            if off + 4 <= rgba.len() {
-                rgba[off] = 240;
-                rgba[off + 1] = 228;
-                rgba[off + 2] = 170;
-                rgba[off + 3] = 255;
-            }
-        }
+    let n = (a.width() as f64) * (a.height() as f64);
+    let luma = |px: &image::Rgba<u8>| -> f64 {
+        0.299 * (px[0] as f64) + 0.587 * (px[1] as f64) + 0.114 * (px[2] as f64)
+    };
+    let mut mean_a = 0.0;
+    let mut mean_b = 0.0;
+    for (pa, pb) in a.pixels().zip(b.pixels()) {
+        mean_a += luma(pa);
+        mean_b += luma(pb);
     }
-}
+    mean_a /= n;
+    mean_b /= n;
 
-pub fn encode_rgba_to_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, CliFailure> {
-    let mut out = Vec::new();
-    {
-        let mut cursor = Cursor::new(&mut out);
-        let mut encoder = png::Encoder::new(&mut cursor, w, h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|e| {
-            CliFailure::asset_error(
-                format!("PNG header encode failed: {e}"),
-                "Check virtual resolution bounds.",
-            )
-        })?;
-        writer.write_image_data(rgba).map_err(|e| {
-            CliFailure::asset_error(
-                format!("PNG pixel data encode failed: {e}"),
-                "Check RGBA buffer size.",
-            )
-        })?;
+    let mut var_a = 0.0;
+    let mut var_b = 0.0;
+    let mut cov = 0.0;
+    for (pa, pb) in a.pixels().zip(b.pixels()) {
+        let da = luma(pa) - mean_a;
+        let db = luma(pb) - mean_b;
+        var_a += da * da;
+        var_b += db * db;
+        cov += da * db;
     }
-    Ok(out)
+    var_a /= n;
+    var_b /= n;
+    cov /= n;
+
+    let c1 = (0.01_f64 * 255.0).powi(2);
+    let c2 = (0.03_f64 * 255.0).powi(2);
+    let num = (2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2);
+    let den = (mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2);
+    (num / den).clamp(0.0, 1.0) as f32
 }

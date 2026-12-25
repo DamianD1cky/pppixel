@@ -1,4 +1,5 @@
--- Deterministic keyframe sequencer helpers for PPPixel V4 scenes.
+-- Deterministic stateless keyframe & timeline sequencer helpers for PPPixel V5 2.5D ARPG scenes.
+-- Stores all timeline progress inside `SimWorld` blackboard keys (zero local Lua upvalue state).
 local Sequencer = {}
 
 local function clamp01(value: number): number
@@ -42,6 +43,17 @@ function Sequencer.sample(keyframes: { { t: number, value: number } }, time: num
         end
     end
     return keyframes[count].value
+end
+
+function Sequencer.advance_clock(world, ctx, key: string, dt: number): number
+    local current = world:bb_get(key) or 0.0
+    local next_t = current + dt
+    ctx:bb_set(key, next_t)
+    return next_t
+end
+
+function Sequencer.reset_clock(ctx, key: string)
+    ctx:bb_set(key, 0.0)
 end
 
 return Sequencer

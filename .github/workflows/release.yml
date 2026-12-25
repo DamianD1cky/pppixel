@@ -38,6 +38,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            libudev-dev \
             libvulkan1 \
             libx11-dev \
             libxcb1-dev \
@@ -54,8 +55,29 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
-        run: cargo build --release --bin pppixel --bin pppixeld --bin pppixel-player --bin pppixel-studio
+      - name: Verify pppixel-player dependency boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree -p pppixel-player --no-default-features --depth 2)
+          for forbidden in egui naga pppixel-baker pppixel-vox-compiler; do
+            if echo "$TREE" | grep -q "$forbidden"; then
+              echo "Forbidden dependency '$forbidden' found in pppixel-player!" >&2
+              exit 1
+            fi
+          done
+
+      - name: Build thin pppixel-player separately (prevent naga feature unification)
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            cargo build --release -p pppixel-player --features gamepad
+          else
+            cargo build --release -p pppixel-player
+          fi
+
+      - name: Build CLI, Daemon, and Studio release binaries
+        run: cargo build --release --bin pppixel --bin pppixeld --bin pppixel-studio
 
       - name: Package Unix archive (.tar.gz)
         if: runner.os != 'Windows'
@@ -73,6 +95,7 @@ jobs:
              "${PKG}/"
           cp README.md README_ZH.md LICENSE "${PKG}/"
           cp -R skills "${PKG}/skills"
+          cp -R templates "${PKG}/templates"
           tar -czf "release-artifacts/${PKG}.tar.gz" "${PKG}"
           ls -lh "release-artifacts/${PKG}.tar.gz"
 
@@ -97,6 +120,7 @@ jobs:
           chmod +x "${APP_DIR}/Contents/MacOS/"*
           cp README.md README_ZH.md LICENSE "${APP_DIR}/Contents/Resources/"
           cp -R skills "${APP_DIR}/Contents/Resources/skills"
+          cp -R templates "${APP_DIR}/Contents/Resources/templates"
 
           if [ -f "packaging/icons/pppixel-studio.png" ]; then
             ICONSET="${DMG_STAGE}/AppIcon.iconset"
@@ -165,6 +189,7 @@ jobs:
           Copy-Item -Path $bins -Destination $pkg
           Copy-Item -Path @("README.md", "README_ZH.md", "LICENSE") -Destination $pkg
           Copy-Item -Recurse "skills" -Destination "$pkg/skills"
+          Copy-Item -Recurse "templates" -Destination "$pkg/templates"
 
           # 1. Portable full suite .zip
           Compress-Archive -Path $pkg -DestinationPath "release-artifacts/$pkg.zip" -Force

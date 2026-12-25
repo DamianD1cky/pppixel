@@ -2,6 +2,7 @@
 name = "pppixel-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
@@ -22,13 +23,16 @@ name = "pppixeld"
 path = "src/bin/pppixeld.rs"
 
 [dependencies]
-png = "0.17"
+glam = { workspace = true }
+image = { workspace = true }
 pollster = "0.4"
+pppixel-baker = { path = "../pppixel-baker" }
 pppixel-core = { path = "../pppixel-core" }
-pppixel-gfx = { path = "../pppixel-gfx" }
-pppixel-player = { path = "../pppixel-player" }
+pppixel-gfx = { path = "../pppixel-gfx", features = ["shader-validation"] }
+pppixel-runtime = { path = "../pppixel-runtime" }
 pppixel-script = { path = "../pppixel-script" }
-pppixel-vox-compiler = { path = "../pppixel-vox-compiler" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 wgpu = { workspace = true }

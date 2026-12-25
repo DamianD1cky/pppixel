@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "pkg"
@@ -8,7 +8,7 @@
   #define OutputDir "release-artifacts"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "PPPixel-Setup-v0.1.0-x86_64"
+  #define OutputBaseFilename "PPPixel-Setup-v0.2.0-x86_64"
 #endif
 
 [Setup]
@@ -42,12 +42,12 @@ Name: "addtopath"; Description: "Add PPPixel CLI (pppixel, pppixeld, pppixel-pla
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\PPPixel Studio"; Filename: "{app}\pppixel-studio.exe"
+Name: "{group}\PPPixel Studio"; Filename: "{app}\pppixel-studio.exe"; WorkingDir: "{app}"
 Name: "{group}\Uninstall PPPixel Studio"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\PPPixel Studio"; Filename: "{app}\pppixel-studio.exe"; Tasks: desktopicon
+Name: "{autodesktop}\PPPixel Studio"; Filename: "{app}\pppixel-studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\pppixel-studio.exe"; Description: "Launch PPPixel Studio"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\pppixel-studio.exe"; WorkingDir: "{app}"; Description: "Launch PPPixel Studio"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const

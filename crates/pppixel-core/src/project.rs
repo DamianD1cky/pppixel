@@ -1,203 +1,177 @@
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
-use crate::style::PaletteConfig;
+use crate::error::{EngineError, EngineResult, ErrorStage};
+use crate::scene::CURRENT_SCHEMA_VERSION;
 
-pub const PROJECT_FORMAT_ID: &str = "pppixel-project";
-pub const PROJECT_SCHEMA_VERSION: u32 = 3;
-pub const VOX_META_SCHEMA_VERSION: u32 = 1;
+pub const PROJECT_FORMAT_ID: &str = "pppixel-project-25d";
+pub const PROJECT_SCHEMA_VERSION: u32 = CURRENT_SCHEMA_VERSION;
+pub const ASSET_MANIFEST_VERSION: u32 = 1;
 
-fn default_project_format() -> String {
-    PROJECT_FORMAT_ID.to_string()
-}
-
-fn default_project_schema_version() -> u32 {
-    PROJECT_SCHEMA_VERSION
-}
-
-fn default_style_dna_path() -> String {
-    "style.dna.json".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSceneEntry {
     pub name: String,
-    #[serde(alias = "sceneFile")]
     pub scene_file: String,
-    #[serde(default, alias = "scriptFile")]
     pub script_file: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectManifest {
-    #[serde(default = "default_project_format")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectManifestV5 {
     pub format: String,
-    #[serde(default = "default_project_schema_version")]
     pub schema_version: u32,
-    #[serde(alias = "projectName")]
     pub project_name: String,
-    #[serde(default = "default_style_dna_path")]
     pub style_dna: String,
-    #[serde(alias = "activeSceneName")]
     pub active_scene_name: String,
-    #[serde(default)]
     pub scenes: Vec<ProjectSceneEntry>,
-    #[serde(default)]
     pub revision: u64,
 }
 
-impl ProjectManifest {
+impl ProjectManifestV5 {
     pub fn new(project_name: impl Into<String>, active_scene: impl Into<String>) -> Self {
         Self {
             format: PROJECT_FORMAT_ID.to_string(),
             schema_version: PROJECT_SCHEMA_VERSION,
             project_name: project_name.into(),
-            style_dna: default_style_dna_path(),
+            style_dna: "style.dna.json".to_string(),
             active_scene_name: active_scene.into(),
             scenes: Vec::new(),
             revision: 1,
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        if self.format != PROJECT_FORMAT_ID {
-            return Err(format!("Unexpected project format: {}", self.format));
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.schema_version != PROJECT_SCHEMA_VERSION {
+            return Err(EngineError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                expected: PROJECT_SCHEMA_VERSION,
+            });
         }
-        if self.schema_version == 0 || self.schema_version > PROJECT_SCHEMA_VERSION {
-            return Err(format!(
-                "Unsupported project schema_version {} (supported 1..={})",
-                self.schema_version, PROJECT_SCHEMA_VERSION
-            ));
+        if self.format != PROJECT_FORMAT_ID {
+            return Err(EngineError::Validation {
+                stage: ErrorStage::Schema,
+                message: format!(
+                    "unexpected project format '{}' (expected '{}')",
+                    self.format, PROJECT_FORMAT_ID
+                ),
+            });
         }
         if self.project_name.trim().is_empty() {
-            return Err("project_name must not be empty".to_string());
+            return Err(EngineError::Validation {
+                stage: ErrorStage::Schema,
+                message: "project_name must not be empty".to_string(),
+            });
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColliderLayer {
-    Solid,
-    Ground,
-    Decor,
-    Trigger,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BakedAssetManifestEntry {
+    pub key: String,
+    pub tier: u8,
+    pub source_path: String,
+    pub output_path: String,
+    pub content_sha256: String,
+    pub atlas_page: u16,
+    pub vram_bytes: u64,
 }
 
-impl Default for ColliderLayer {
-    fn default() -> Self {
-        Self::Solid
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetManifestV5 {
+    pub version: u32,
+    pub baker_version: String,
+    pub total_vram_bytes: u64,
+    pub entries: BTreeMap<String, BakedAssetManifestEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "shape", rename_all = "snake_case")]
-pub enum VoxColliderShape {
-    Aabb { half_extents: [f32; 3] },
-    Cylinder { radius: f32, height: f32 },
-    None,
-}
-
-impl Default for VoxColliderShape {
-    fn default() -> Self {
-        Self::Aabb {
-            half_extents: [0.5, 0.5, 0.5],
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VoxColliderMeta {
-    #[serde(default)]
-    pub layer: ColliderLayer,
-    #[serde(default)]
-    pub shape: VoxColliderShape,
-}
-
-impl Default for VoxColliderMeta {
-    fn default() -> Self {
+impl AssetManifestV5 {
+    pub fn new(baker_version: impl Into<String>) -> Self {
         Self {
-            layer: ColliderLayer::Solid,
-            shape: VoxColliderShape::default(),
+            version: ASSET_MANIFEST_VERSION,
+            baker_version: baker_version.into(),
+            total_vram_bytes: 0,
+            entries: BTreeMap::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VoxSourceMeta {
-    #[serde(default = "default_source_kind")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub source_files: Vec<String>,
-}
+/// Safely resolves `rel_path` strictly inside `project_root`, rejecting traversal (`..`) and
+/// symlink escapes outside the canonicalized root.
+pub fn safe_resolve_in_project(project_root: &Path, rel_path: &Path) -> EngineResult<PathBuf> {
+    if rel_path.is_absolute() {
+        return Err(EngineError::PathTraversal {
+            path: rel_path.to_path_buf(),
+            root: project_root.to_path_buf(),
+        });
+    }
 
-fn default_source_kind() -> String {
-    "imported_vox".to_string()
-}
-
-impl Default for VoxSourceMeta {
-    fn default() -> Self {
-        Self {
-            kind: default_source_kind(),
-            prompt: None,
-            source_files: Vec::new(),
+    let mut normalized = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(EngineError::PathTraversal {
+                    path: rel_path.to_path_buf(),
+                    root: project_root.to_path_buf(),
+                });
+            }
         }
     }
-}
 
-fn default_vox_meta_schema_version() -> u32 {
-    VOX_META_SCHEMA_VERSION
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VoxMeta {
-    #[serde(default = "default_vox_meta_schema_version")]
-    pub schema_version: u32,
-    pub asset: String,
-    pub content_hash: String,
-    #[serde(default)]
-    pub ground_offset_vox: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub override_vox_per_meter: Option<f32>,
-    #[serde(default)]
-    pub collider: VoxColliderMeta,
-    pub palette_binding_version: String,
-    #[serde(default)]
-    pub source: VoxSourceMeta,
-}
-
-impl VoxMeta {
-    pub fn meta_path_for_vox(vox_rel_path: &str) -> String {
-        format!("{vox_rel_path}.meta.json")
+    if normalized.as_os_str().is_empty() {
+        return Err(EngineError::PathTraversal {
+            path: rel_path.to_path_buf(),
+            root: project_root.to_path_buf(),
+        });
     }
 
-    pub fn is_palette_compatible(&self, palette: &PaletteConfig) -> bool {
-        self.palette_binding_version == compute_palette_binding_version(palette)
+    let canonical_root = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    let candidate = canonical_root.join(&normalized);
+
+    // Walk each component with `symlink_metadata` so live AND dangling symlinks escaping
+    // `canonical_root` are caught before any file creation occurs.
+    let mut cursor = canonical_root.clone();
+    for comp in normalized.components() {
+        cursor.push(comp);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    match cursor.canonicalize() {
+                        Ok(resolved) if resolved.starts_with(&canonical_root) => {}
+                        _ => {
+                            return Err(EngineError::PathTraversal {
+                                path: rel_path.to_path_buf(),
+                                root: canonical_root,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(EngineError::Io {
+                    path: cursor,
+                    source,
+                });
+            }
+        }
     }
+
+    if !candidate.starts_with(&canonical_root) {
+        return Err(EngineError::PathTraversal {
+            path: rel_path.to_path_buf(),
+            root: canonical_root,
+        });
+    }
+    Ok(candidate)
 }
 
-pub fn compute_palette_binding_version(palette: &PaletteConfig) -> String {
-    let mut slots: Vec<(u8, &'static str)> = palette
-        .ramps
-        .iter()
-        .map(|ramp| (ramp.id, ramp.material.as_str()))
-        .collect();
-    slots.sort_unstable_by_key(|&(id, _)| id);
-
-    let mut canonical = String::with_capacity(slots.len() * 12);
-    for (id, mat) in slots {
-        canonical.push_str(&id.to_string());
-        canonical.push(':');
-        canonical.push_str(mat);
-        canonical.push('\n');
-    }
-    let digest = sha256_hex(canonical.as_bytes());
-    format!("pbv1:{}", &digest[..16])
-}
-
-pub fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -217,7 +191,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {
@@ -226,10 +200,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut words = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
-        for idx in 0..16 {
+    for chunk in padded.as_chunks::<64>().0 {
+        for (idx, word) in words.iter_mut().enumerate().take(16) {
             let base = idx * 4;
-            words[idx] = u32::from_be_bytes([
+            *word = u32::from_be_bytes([
                 chunk[base],
                 chunk[base + 1],
                 chunk[base + 2],
@@ -282,59 +256,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
         state[7] = state[7].wrapping_add(h);
     }
 
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in state {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
     }
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::style::{MaterialType, StyleDna};
-
-    #[test]
-    fn sha256_matches_standard_test_vector() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = sha256_bytes(data);
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
-
-    #[test]
-    fn palette_binding_version_only_tracks_ramp_id_and_material() {
-        let mut style_a = StyleDna::default();
-        let v_a = compute_palette_binding_version(&style_a.palette);
-
-        style_a.name = "renamed-world".to_string();
-        style_a.palette.ramps[0].base = "#112233".to_string();
-        style_a.palette.ramps[0].name = "renamed_ink".to_string();
-        assert_eq!(compute_palette_binding_version(&style_a.palette), v_a);
-
-        style_a.palette.ramps[0].material = MaterialType::Emissive;
-        assert_ne!(compute_palette_binding_version(&style_a.palette), v_a);
-    }
-
-    #[test]
-    fn project_manifest_reads_legacy_camel_case_and_v3_snake_case() {
-        let legacy = r#"{
-            "format": "pppixel-project",
-            "schema_version": 2,
-            "projectName": "Legacy Game",
-            "activeSceneName": "Intro",
-            "scenes": [
-                { "name": "Intro", "sceneFile": "scenes/intro.scene.json", "scriptFile": "scripts/intro.ts" }
-            ]
-        }"#;
-        let parsed: ProjectManifest = serde_json::from_str(legacy).unwrap();
-        assert!(parsed.validate().is_ok());
-        assert_eq!(parsed.project_name, "Legacy Game");
-        assert_eq!(parsed.style_dna, "style.dna.json");
-        assert_eq!(parsed.scenes[0].scene_file, "scenes/intro.scene.json");
-    }
+    out
 }

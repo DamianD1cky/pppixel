@@ -1,0 +1,15 @@
+{
+  "format": "pppixel-project-25d",
+  "schema_version": 4,
+  "project_name": "Harbor Tavern ARPG Slice",
+  "style_dna": "style.dna.json",
+  "active_scene_name": "harbor_tavern",
+  "scenes": [
+    {
+      "name": "harbor_tavern",
+      "scene_file": "scenes/harbor_tavern.scene.json",
+      "script_file": "scripts/main.luau"
+    }
+  ],
+  "revision": 1
+}

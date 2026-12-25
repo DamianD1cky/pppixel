@@ -2,19 +2,30 @@
 name = "pppixel-gfx"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
-description.workspace = true
+description = "Modular 7-Pass 2.5D wgpu pixel rendering pipeline and native CJK UI for PPPixel V5"
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+shader-validation = ["dep:naga"]
+
 [dependencies]
 bytemuck.workspace = true
+fontdue.workspace = true
 glam.workspace = true
-naga = { version = "24.0", features = ["wgsl-in"] }
+naga = { version = "24.0", features = ["wgsl-in"], optional = true }
 pppixel-core = { path = "../pppixel-core" }
+taffy.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
 wgpu = { workspace = true }
 
 [dev-dependencies]
+image.workspace = true
 pollster = "0.4"
+pppixel-baker = { path = "../pppixel-baker" }

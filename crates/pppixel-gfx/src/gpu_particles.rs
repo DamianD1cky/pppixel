@@ -1,706 +1,587 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
-use pppixel_core::field::{collect_active_field_kernels, normalize_dir_xz};
 use pppixel_core::{
-    ParticleSimMode, World, MAX_FIELD_KERNELS, MAX_GPU_PARTICLES,
+    FieldKernel25D, FieldKernelKind, ParticleBurst25D, ParticleEmitter25D, ViewportTransform,
+    WindFieldConfig,
 };
-use wgpu::util::DeviceExt;
 
-pub const MAX_GPU_EMITTERS: usize = 16;
+use crate::gbuffer::StageGBuffer;
+
+pub const MAX_GPU_PARTICLES_25D: usize = 4096;
+pub const MAX_GPU_EMITTERS_25D: usize = 32;
+pub const MAX_GPU_FIELD_KERNELS_25D: usize = 32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct GpuParticle {
+pub struct GpuParticle25D {
     pub pos_age: [f32; 4],
     pub vel_life: [f32; 4],
-    pub euler_state: [f32; 4],
-    pub size_drag: [f32; 4],
+    pub color_start: [f32; 4],
+    pub color_end: [f32; 4],
+    pub props: [f32; 4],
+    pub aux: [f32; 4], // x = gravity_z
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct EmitterDescGpu {
-    pos_life: [f32; 4],
-    area_spread: [f32; 4],
-    vel_grav: [f32; 4],
-    size_phys: [f32; 4],
-    bounce_tumble: [f32; 4],
-    burst_pos_count: [f32; 4],
-    slice_meta: [u32; 4],
+struct EmitterGpu25D {
+    pos_rate: [f32; 4],
+    vel_life: [f32; 4],
+    spread_grav: [f32; 4],
+    color_start: [f32; 4],
+    color_end: [f32; 4],
+    params: [f32; 4],
+    slice: [u32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct FieldKernelGpu {
+struct FieldKernelGpu25D {
     pos_radius: [f32; 4],
-    fwd_kind: [f32; 4],
-    strength_lift_swirl_spd: [f32; 4],
+    dir_time: [f32; 4],
+    kind_pad: [u32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ParticleSimUniforms {
-    dt_time_pad: [f32; 4],
-    seed_counts: [u32; 4],
-    wind_params0: [f32; 4],
-    wind_params1: [f32; 4],
-    tilemap_bounds: [f32; 4],
-    gi_origin_voxel: [f32; 4],
-    gi_dims_enabled: [f32; 4],
+    dt_time_seed_step: [f32; 4],
+    counts: [u32; 4],
+    wind0: [f32; 4],
+    wind1: [f32; 4],
+    wind_origin: [f32; 4],
+    cam0: [f32; 4],
+    cam1: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ParticleRenderUniforms {
-    view_proj: [[f32; 4]; 4],
-    screen_tod: [f32; 4],
-    sun_dir_pad: [f32; 4],
+    cam0: [f32; 4],
+    cam1: [f32; 4],
+    stage_h_pad: [f32; 4],
 }
 
-pub struct GpuParticlePass {
+/// Purely decorative 2.5D GPU compute particle pass (Pass 5).
+/// Collides against `rt_world_height` and NEVER writes back into `SimWorld`.
+pub struct GpuParticle25DPass {
     sim_pipeline: wgpu::ComputePipeline,
-    sim_bgl: wgpu::BindGroupLayout,
-    sim_bg: wgpu::BindGroup,
     render_pipeline: wgpu::RenderPipeline,
+    sim_bgl: wgpu::BindGroupLayout,
     render_bgl: wgpu::BindGroupLayout,
-    render_bg: wgpu::BindGroup,
     sim_uniform_buf: wgpu::Buffer,
     render_uniform_buf: wgpu::Buffer,
     particle_buf: wgpu::Buffer,
     emitter_buf: wgpu::Buffer,
     kernel_buf: wgpu::Buffer,
-    sim_seed: u32,
-    step_index: u32,
-    last_world_epoch: u64,
-    last_burst_seq: u64,
+    step_counter: u32,
+    burst_cursor: usize,
+    burst_high_water: usize,
+    burst_ttl_sec: f32,
+    emitter_slots: u32,
+    emitter_ttl_sec: f32,
     active_slot_count: u32,
 }
 
-impl GpuParticlePass {
-    pub fn new(
-        device: &wgpu::Device,
-        tile_surface_view: &wgpu::TextureView,
-        voxel_gi_occ_view: &wgpu::TextureView,
-        palette_lut_view: &wgpu::TextureView,
-        nearest_sampler: &wgpu::Sampler,
-    ) -> Self {
+impl GpuParticle25DPass {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pass_particles.sim_bgl"),
+            entries: &[
+                buf_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                buf_entry(
+                    2,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf_entry(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let render_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pass_particles.render_bgl"),
+            entries: &[
+                buf_entry(0, wgpu::ShaderStages::VERTEX, wgpu::BufferBindingType::Uniform),
+                buf_entry(
+                    1,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pppixel_particles_sim_cs"),
+            label: Some("particles_sim.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("particles_sim.wgsl").into()),
         });
+        let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pass_particles.sim_layout"),
+            bind_group_layouts: &[&sim_bgl],
+            push_constant_ranges: &[],
+        });
+        let sim_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pass_particles.sim_pipeline"),
+            layout: Some(&sim_layout),
+            module: &sim_shader,
+            entry_point: Some("cs_sim"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pppixel_particles_render_vsfs"),
+            label: Some("particles_render.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("particles_render.wgsl").into()),
         });
+        let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pass_particles.render_layout"),
+            bind_group_layouts: &[&render_bgl],
+            push_constant_ranges: &[],
+        });
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pass_particles.render_pipeline"),
+            layout: Some(&render_layout),
+            vertex: wgpu::VertexState {
+                module: &render_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &render_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: StageGBuffer::STAGE_FINAL_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
-        let sim_bgl = create_sim_bgl(device);
-        let render_bgl = create_render_bgl(device);
-        let sim_pipeline = create_sim_pipeline(device, &sim_bgl, &sim_shader);
-        let render_pipeline = create_render_pipeline(device, &render_bgl, &render_shader);
-
-        let sim_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gpu_particle_sim_uniforms"),
-            contents: bytemuck::bytes_of(&ParticleSimUniforms::zeroed()),
+        let sim_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pass_particles.sim_uniforms"),
+            size: std::mem::size_of::<ParticleSimUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let render_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gpu_particle_render_uniforms"),
-            contents: bytemuck::bytes_of(&ParticleRenderUniforms::zeroed()),
+        let render_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pass_particles.render_uniforms"),
+            size: std::mem::size_of::<ParticleRenderUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-
-        let mut init_particles = vec![GpuParticle::zeroed(); MAX_GPU_PARTICLES];
-        for p in &mut init_particles {
-            p.pos_age[3] = -1.0;
-        }
-        let particle_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gpu_particle_pool_32k"),
-            contents: bytemuck::cast_slice(&init_particles),
+        let particle_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pass_particles.pool"),
+            size: (MAX_GPU_PARTICLES_25D * std::mem::size_of::<GpuParticle25D>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-
-        let emitter_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gpu_particle_emitters_16"),
-            contents: bytemuck::cast_slice(&[EmitterDescGpu::zeroed(); MAX_GPU_EMITTERS]),
+        let emitter_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pass_particles.emitters"),
+            size: (MAX_GPU_EMITTERS_25D * std::mem::size_of::<EmitterGpu25D>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-
-        let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gpu_particle_kernels_16"),
-            contents: bytemuck::cast_slice(&[FieldKernelGpu::zeroed(); MAX_FIELD_KERNELS]),
+        let kernel_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pass_particles.kernels"),
+            size: (MAX_GPU_FIELD_KERNELS_25D * std::mem::size_of::<FieldKernelGpu25D>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-
-        let sim_bg = create_sim_bg(
-            device,
-            &sim_bgl,
-            &sim_uniform_buf,
-            &particle_buf,
-            &emitter_buf,
-            &kernel_buf,
-            tile_surface_view,
-            voxel_gi_occ_view,
-        );
-        let render_bg = create_render_bg(
-            device,
-            &render_bgl,
-            &render_uniform_buf,
-            &particle_buf,
-            palette_lut_view,
-            nearest_sampler,
-        );
 
         Self {
             sim_pipeline,
-            sim_bgl,
-            sim_bg,
             render_pipeline,
+            sim_bgl,
             render_bgl,
-            render_bg,
             sim_uniform_buf,
             render_uniform_buf,
             particle_buf,
             emitter_buf,
             kernel_buf,
-            sim_seed: 1,
-            step_index: 0,
-            last_world_epoch: u64::MAX,
-            last_burst_seq: 0,
+            step_counter: 0,
+            burst_cursor: 0,
+            burst_high_water: 0,
+            burst_ttl_sec: 0.0,
+            emitter_slots: 0,
+            emitter_ttl_sec: 0.0,
             active_slot_count: 0,
         }
     }
 
-    pub fn rebind_sim(
-        &mut self,
+    pub fn create_bind_groups(
+        &self,
         device: &wgpu::Device,
-        tile_surface_view: &wgpu::TextureView,
-        voxel_gi_occ_view: &wgpu::TextureView,
-    ) {
-        self.sim_bg = create_sim_bg(
-            device,
-            &self.sim_bgl,
-            &self.sim_uniform_buf,
-            &self.particle_buf,
-            &self.emitter_buf,
-            &self.kernel_buf,
-            tile_surface_view,
-            voxel_gi_occ_view,
-        );
-    }
-
-    pub fn rebind_render(
-        &mut self,
-        device: &wgpu::Device,
-        palette_lut_view: &wgpu::TextureView,
-        nearest_sampler: &wgpu::Sampler,
-    ) {
-        self.render_bg = create_render_bg(
-            device,
-            &self.render_bgl,
-            &self.render_uniform_buf,
-            &self.particle_buf,
-            palette_lut_view,
-            nearest_sampler,
-        );
-    }
-
-    pub fn reload_sim_shader(&mut self, device: &wgpu::Device, wgsl_src: &str) -> Result<(), String> {
-        crate::validate_wgsl_source("particles_sim.wgsl", wgsl_src)?;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pppixel_particles_sim_cs_reloaded"),
-            source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
+        gbuf: &StageGBuffer,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let sim_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pass_particles.sim_bg"),
+            layout: &self.sim_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.sim_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.particle_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.emitter_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.kernel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&gbuf.rt_world_height_view),
+                },
+            ],
         });
-        self.sim_pipeline = create_sim_pipeline(device, &self.sim_bgl, &shader);
-        Ok(())
-    }
-
-    pub fn reload_render_shader(&mut self, device: &wgpu::Device, wgsl_src: &str) -> Result<(), String> {
-        crate::validate_wgsl_source("particles_render.wgsl", wgsl_src)?;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pppixel_particles_render_vsfs_reloaded"),
-            source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
+        let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pass_particles.render_bg"),
+            layout: &self.render_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.render_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.particle_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&gbuf.rt_world_height_view),
+                },
+            ],
         });
-        self.render_pipeline = create_render_pipeline(device, &self.render_bgl, &shader);
-        Ok(())
+        (sim_bg, render_bg)
     }
 
-    pub fn reset(&mut self, queue: &wgpu::Queue, seed: u64) {
-        let mut init_particles = vec![GpuParticle::zeroed(); MAX_GPU_PARTICLES];
-        for p in &mut init_particles {
-            p.pos_age[3] = -1.0;
+    /// Spawns one-shot decorative bursts directly into the upper half of the GPU particle pool.
+    pub fn spawn_bursts(&mut self, queue: &wgpu::Queue, bursts: &[ParticleBurst25D]) {
+        let burst_start = MAX_GPU_PARTICLES_25D / 2;
+        let burst_cap = MAX_GPU_PARTICLES_25D - burst_start;
+        for burst in bursts {
+            let count = (burst.count as usize).min(256);
+            if count == 0 {
+                continue;
+            }
+            let mut batch = Vec::with_capacity(count);
+            let col = rgba_u8_to_f32(burst.color_rgba);
+            let col_end = [col[0] * 0.5, col[1] * 0.5, col[2] * 0.5, 0.0];
+            for i in 0..count {
+                let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
+                let sp = burst.speed * (0.5 + 0.5 * ((i * 7 % 11) as f32 / 10.0));
+                batch.push(GpuParticle25D {
+                    pos_age: [burst.pos.x, burst.pos.y, burst.pos.z, 0.0],
+                    vel_life: [angle.cos() * sp, angle.sin() * sp, sp * 0.85, 0.65],
+                    color_start: col,
+                    color_end: col_end,
+                    props: [2.0, 0.4, 1.0, if burst.emissive { 1.0 } else { 0.0 }],
+                    aux: [-2.0, 0.0, 0.0, 0.0],
+                });
+            }
+            let slot = burst_start + (self.burst_cursor % burst_cap);
+            let first_chunk = (MAX_GPU_PARTICLES_25D - slot).min(batch.len());
+            let offset = (slot * std::mem::size_of::<GpuParticle25D>()) as u64;
+            queue.write_buffer(
+                &self.particle_buf,
+                offset,
+                bytemuck::cast_slice(&batch[..first_chunk]),
+            );
+            if first_chunk < batch.len() {
+                let wrap_offset = (burst_start * std::mem::size_of::<GpuParticle25D>()) as u64;
+                queue.write_buffer(
+                    &self.particle_buf,
+                    wrap_offset,
+                    bytemuck::cast_slice(&batch[first_chunk..]),
+                );
+                self.burst_high_water = burst_cap;
+            } else {
+                let end_in_burst = (self.burst_cursor % burst_cap) + first_chunk;
+                self.burst_high_water = self.burst_high_water.max(end_in_burst).min(burst_cap);
+            }
+            self.burst_cursor = (self.burst_cursor + count) % burst_cap;
+            self.burst_ttl_sec = self.burst_ttl_sec.max(0.75);
+            let burst_end = (burst_start + self.burst_high_water) as u32;
+            self.active_slot_count = self.active_slot_count.max(burst_end);
         }
-        queue.write_buffer(&self.particle_buf, 0, bytemuck::cast_slice(&init_particles));
-        self.sim_seed = ((seed as u32) ^ ((seed >> 32) as u32)).max(1);
-        self.step_index = 0;
-        self.last_burst_seq = 0;
     }
 
-    pub fn reset_for_epoch(&mut self, queue: &wgpu::Queue, epoch: u64, seed: u64) {
-        self.last_world_epoch = epoch;
-        self.reset(queue, seed);
-    }
-
-    pub fn active_count(&self) -> u32 {
+    pub fn active_slot_count(&self) -> u32 {
         self.active_slot_count
     }
 
-    pub fn has_gpu_emitters(world: &World) -> bool {
-        world
-            .emitters
-            .iter()
-            .any(|em| em.enabled && em.sim_mode == ParticleSimMode::GpuStateful)
+    pub fn vram_bytes(&self) -> u64 {
+        (MAX_GPU_PARTICLES_25D * std::mem::size_of::<GpuParticle25D>()
+            + MAX_GPU_EMITTERS_25D * std::mem::size_of::<EmitterGpu25D>()
+            + MAX_GPU_FIELD_KERNELS_25D * std::mem::size_of::<FieldKernelGpu25D>()) as u64
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_step(
+    pub fn encode(
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        world: &World,
-        dt: f32,
-        gi_origin: [f32; 3],
-        gi_voxel_size: f32,
-        gi_dims: [u32; 3],
-    ) {
-        if self.last_world_epoch != world.sim_epoch {
-            self.last_world_epoch = world.sim_epoch;
-            self.reset(queue, world.sim_epoch.wrapping_add(1));
-        }
-
-        let mut gpu_emitters: Vec<&pppixel_core::ParticleEmitter> = world
-            .emitters
-            .iter()
-            .filter(|em| em.enabled && em.sim_mode == ParticleSimMode::GpuStateful)
-            .collect();
-        if gpu_emitters.is_empty() {
-            self.active_slot_count = 0;
-            return;
-        }
-        gpu_emitters.sort_by_key(|em| em.id);
-        gpu_emitters.truncate(MAX_GPU_EMITTERS);
-
-        let mut descs = [EmitterDescGpu::zeroed(); MAX_GPU_EMITTERS];
-        let mut cursor = 0u32;
-        let mut newest_burst = self.last_burst_seq;
-
-        for (i, em) in gpu_emitters.iter().enumerate() {
-            let remaining = (MAX_GPU_PARTICLES as u32).saturating_sub(cursor);
-            if remaining == 0 {
-                break;
+        gbuf: &StageGBuffer,
+        sim_bg: &wgpu::BindGroup,
+        render_bg: &wgpu::BindGroup,
+        viewport: &ViewportTransform,
+        wind: &WindFieldConfig,
+        emitters: &[ParticleEmitter25D],
+        kernels: &[FieldKernel25D],
+        dt_sec: f32,
+        time_sec: f32,
+    ) -> u32 {
+        let num_emitters = emitters.len().min(MAX_GPU_EMITTERS_25D);
+        let emitter_budget = MAX_GPU_PARTICLES_25D / 2;
+        let mut gpu_emitters = Vec::with_capacity(num_emitters);
+        let dt_clamped = dt_sec.clamp(0.0, 0.05);
+        if let Some(per_em) = emitter_budget.checked_div(num_emitters) {
+            let per_em = per_em.max(1) as u32;
+            let mut max_life = 0.0f32;
+            for (i, em) in emitters.iter().take(num_emitters).enumerate() {
+                if em.rate_per_sec > 0.0 {
+                    max_life = max_life.max(em.lifetime_sec.max(0.05));
+                }
+                gpu_emitters.push(EmitterGpu25D {
+                    pos_rate: [em.pos.x, em.pos.y, em.pos.z, em.rate_per_sec],
+                    vel_life: [
+                        em.initial_vel[0],
+                        em.initial_vel[1],
+                        em.initial_vel[2],
+                        em.lifetime_sec.max(0.05),
+                    ],
+                    spread_grav: [
+                        em.spread_vel[0],
+                        em.spread_vel[1],
+                        em.spread_vel[2],
+                        em.gravity_z,
+                    ],
+                    color_start: rgba_u8_to_f32(em.color_start_rgba),
+                    color_end: rgba_u8_to_f32(em.color_end_rgba),
+                    params: [
+                        em.wind_response,
+                        em.size_px.max(1) as f32,
+                        if em.collide_height_mask { 1.0 } else { 0.0 },
+                        if em.emissive { 1.0 } else { 0.0 },
+                    ],
+                    slice: [(i as u32) * per_em, per_em, 0, 0],
+                });
             }
-            let slice_count = em.effective_gpu_quota().min(remaining);
-
-            let mut packed_ramps = 0u32;
-            let ramp_count: u32;
-            if em.palette_ramps.is_empty() {
-                let rgb = [
-                    (em.color_start[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (em.color_start[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (em.color_start[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                ];
-                let q = world
-                    .style
-                    .palette
-                    .quantize_to_ramp(rgb, None)
-                    .unwrap_or(1);
-                packed_ramps = q as u32;
-                ramp_count = 1;
+            queue.write_buffer(&self.emitter_buf, 0, bytemuck::cast_slice(&gpu_emitters));
+            self.emitter_slots = (num_emitters as u32) * per_em;
+            if max_life > 0.0 {
+                self.emitter_ttl_sec = self.emitter_ttl_sec.max(max_life);
             } else {
-                let cnt = em.palette_ramps.len().min(4);
-                for (ri, &rid) in em.palette_ramps.iter().take(4).enumerate() {
-                    packed_ramps |= (rid.max(1) as u32) << (ri * 8);
-                }
-                ramp_count = cnt as u32;
+                self.emitter_ttl_sec = (self.emitter_ttl_sec - dt_clamped).max(0.0);
             }
-
-            let mut burst_pos = em.pos;
-            let mut burst_count = 0.0f32;
-            for req in &world.pending_particle_bursts {
-                if req.seq > self.last_burst_seq && req.emitter_id == em.id {
-                    newest_burst = newest_burst.max(req.seq);
-                    burst_count = (burst_count + req.count as f32).min(slice_count as f32);
-                    if let Some(p) = req.pos {
-                        burst_pos = p;
-                    }
-                }
-            }
-
-            let flags = (em.max_bounces.min(15) as u32)
-                | (1u32 << 4)
-                | (if em.emissive { 1u32 << 5 } else { 0 })
-                | ((ramp_count & 0x0F) << 8);
-
-            descs[i] = EmitterDescGpu {
-                pos_life: [em.pos[0], em.pos[1], em.pos[2], em.lifetime.max(0.25)],
-                area_spread: [em.area[0], em.area[1], em.area[2], em.spread],
-                vel_grav: [em.velocity[0], em.velocity[1], em.velocity[2], em.gravity],
-                size_phys: [
-                    em.size_start.max(0.01),
-                    em.size_end.max(0.01),
-                    em.drag.max(0.05),
-                    em.wind_sensitivity.max(0.0),
-                ],
-                bounce_tumble: [
-                    em.restitution.clamp(0.0, 0.9),
-                    em.lift_threshold.max(0.05),
-                    em.tumble_speed,
-                    em.backface_shade_delta.clamp(-0.6, 0.6),
-                ],
-                burst_pos_count: [burst_pos[0], burst_pos[1], burst_pos[2], burst_count],
-                slice_meta: [cursor, slice_count, packed_ramps, flags],
-            };
-            cursor += slice_count;
-        }
-        self.last_burst_seq = newest_burst;
-        self.active_slot_count = cursor;
-        if cursor == 0 {
-            return;
-        }
-
-        let resolved_kernels = collect_active_field_kernels(world);
-        let mut kernel_gpu = [FieldKernelGpu::zeroed(); MAX_FIELD_KERNELS];
-        for (i, k) in resolved_kernels.iter().take(MAX_FIELD_KERNELS).enumerate() {
-            kernel_gpu[i] = FieldKernelGpu {
-                pos_radius: [k.pos[0], k.pos[1], k.pos[2], k.radius],
-                fwd_kind: [k.fwd[0], k.fwd[1], k.fwd[2], k.kind.as_u32() as f32],
-                strength_lift_swirl_spd: [k.strength, k.lift, k.swirl, k.speed_factor],
-            };
-        }
-
-        let sf = &world.spatial_field;
-        let wind_dir = if sf.enabled {
-            normalize_dir_xz(sf.direction_xz)
         } else {
-            glam::Vec2::ZERO
-        };
-        let sim_uni = ParticleSimUniforms {
-            dt_time_pad: [
-                dt.clamp(0.001, 0.05),
-                world.time,
-                world.tilemap.width as f32,
-                world.tilemap.height as f32,
-            ],
-            seed_counts: [
-                self.sim_seed,
-                self.step_index,
-                gpu_emitters.len() as u32,
-                resolved_kernels.len().min(MAX_FIELD_KERNELS) as u32,
-            ],
-            wind_params0: [
-                wind_dir.x,
-                wind_dir.y,
-                sf.base_strength * sf.strength_scale,
-                sf.wave_speed.max(0.25),
-            ],
-            wind_params1: [
-                sf.origin_xz[0],
-                sf.origin_xz[1],
-                sf.gust_amp * sf.strength_scale,
-                sf.gust_freq,
-            ],
-            tilemap_bounds: [
-                0.0,
-                0.0,
-                world.tilemap.width.max(1) as f32,
-                world.tilemap.height.max(1) as f32,
-            ],
-            gi_origin_voxel: [gi_origin[0], gi_origin[1], gi_origin[2], gi_voxel_size],
-            gi_dims_enabled: [
-                gi_dims[0] as f32,
-                gi_dims[1] as f32,
-                gi_dims[2] as f32,
-                if world.style.voxel_gi.enabled { 1.0 } else { 0.0 },
-            ],
-        };
+            self.emitter_ttl_sec = (self.emitter_ttl_sec - dt_clamped).max(0.0);
+            if self.emitter_ttl_sec <= 0.0 {
+                self.emitter_slots = 0;
+            }
+        }
 
-        queue.write_buffer(&self.emitter_buf, 0, bytemuck::cast_slice(&descs));
-        queue.write_buffer(&self.kernel_buf, 0, bytemuck::cast_slice(&kernel_gpu));
-        queue.write_buffer(&self.sim_uniform_buf, 0, bytemuck::bytes_of(&sim_uni));
+        if self.burst_ttl_sec > 0.0 {
+            self.burst_ttl_sec = (self.burst_ttl_sec - dt_clamped).max(0.0);
+            if self.burst_ttl_sec <= 0.0 {
+                self.burst_high_water = 0;
+                self.burst_cursor = 0;
+            }
+        }
 
-        let wg_count = cursor.div_ceil(64);
+        let burst_end = if self.burst_ttl_sec > 0.0 && self.burst_high_water > 0 {
+            (emitter_budget + self.burst_high_water) as u32
+        } else {
+            0
+        };
+        let emitter_end = if self.emitter_ttl_sec > 0.0 {
+            self.emitter_slots
+        } else {
+            0
+        };
+        self.active_slot_count = emitter_end.max(burst_end);
+
+        if self.active_slot_count == 0 {
+            return 0;
+        }
+
+        let num_kernels = kernels.len().min(MAX_GPU_FIELD_KERNELS_25D);
+        if num_kernels > 0 {
+            let mut gpu_kernels = Vec::with_capacity(num_kernels);
+            for k in kernels.iter().take(num_kernels) {
+                let kind_id = match k.kind {
+                    FieldKernelKind::DirectionalPush => 0,
+                    FieldKernelKind::WakeVortex => 1,
+                    FieldKernelKind::RadialImpulse => 2,
+                    FieldKernelKind::TurbulenceZone => 3,
+                };
+                gpu_kernels.push(FieldKernelGpu25D {
+                    pos_radius: [k.pos_xy[0], k.pos_xy[1], k.radius, k.strength],
+                    dir_time: [k.dir_xy[0], k.dir_xy[1], k.birth_time, k.lifetime],
+                    kind_pad: [kind_id, 0, 0, 0],
+                });
+            }
+            queue.write_buffer(&self.kernel_buf, 0, bytemuck::cast_slice(&gpu_kernels));
+        }
+
+        self.step_counter = self.step_counter.wrapping_add(1);
+        let sim_u = ParticleSimUniforms {
+            dt_time_seed_step: [
+                dt_clamped,
+                time_sec,
+                1337.0,
+                self.step_counter as f32,
+            ],
+            counts: [
+                self.active_slot_count,
+                num_emitters as u32,
+                num_kernels as u32,
+                0,
+            ],
+            wind0: [
+                wind.direction_xy[0],
+                wind.direction_xy[1],
+                wind.base_strength,
+                wind.wave_speed,
+            ],
+            wind1: [
+                wind.gust_amp,
+                wind.gust_freq,
+                if wind.enabled { 1.0 } else { 0.0 },
+                0.0,
+            ],
+            wind_origin: [wind.origin_xy[0], wind.origin_xy[1], 0.0, 0.0],
+            cam0: [
+                viewport.config.virtual_width as f32,
+                viewport.config.virtual_height as f32,
+                viewport.camera.cam_snap_px.x as f32,
+                viewport.camera.cam_snap_px.y as f32,
+            ],
+            cam1: [
+                viewport.config.pixels_per_unit,
+                viewport.config.foreshorten_y,
+                viewport.config.height_scale_y,
+                0.0,
+            ],
+        };
+        queue.write_buffer(&self.sim_uniform_buf, 0, bytemuck::bytes_of(&sim_u));
+
+        let ren_u = ParticleRenderUniforms {
+            cam0: sim_u.cam0,
+            cam1: [
+                viewport.config.pixels_per_unit,
+                viewport.config.foreshorten_y,
+                viewport.config.height_scale_y,
+                gbuf.width as f32,
+            ],
+            stage_h_pad: [gbuf.height as f32, 0.0, 0.0, 0.0],
+        };
+        queue.write_buffer(&self.render_uniform_buf, 0, bytemuck::bytes_of(&ren_u));
+
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("pass0b_gpu_particles_sim"),
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pass5a.gpu_particles_sim"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.sim_pipeline);
-            pass.set_bind_group(0, &self.sim_bg, &[]);
-            pass.dispatch_workgroups(wg_count, 1, 1);
+            cpass.set_pipeline(&self.sim_pipeline);
+            cpass.set_bind_group(0, sim_bg, &[]);
+            cpass.dispatch_workgroups(self.active_slot_count.div_ceil(64), 1, 1);
         }
-        self.step_index = self.step_index.wrapping_add(1);
-    }
 
-    pub fn prepare_render_uniforms(
-        &self,
-        queue: &wgpu::Queue,
-        view_proj: Mat4,
-        virtual_w: u32,
-        virtual_h: u32,
-        world: &World,
-        sun_dir: Vec3,
-    ) {
-        let night = world.settings.night;
-        let uni = ParticleRenderUniforms {
-            view_proj: view_proj.to_cols_array_2d(),
-            screen_tod: [
-                virtual_w as f32,
-                virtual_h as f32,
-                world.settings.effective_time_of_day(),
-                0.62 * (1.0 - night) + 0.22 * night,
-            ],
-            sun_dir_pad: [sun_dir.x, sun_dir.y, sun_dir.z, night],
-        };
-        queue.write_buffer(&self.render_uniform_buf, 0, bytemuck::bytes_of(&uni));
-    }
-
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) -> bool {
-        if self.active_slot_count == 0 {
-            return false;
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pass5b.gpu_particles_render"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &gbuf.rt_stage_final_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.render_pipeline);
+            rpass.set_bind_group(0, render_bg, &[]);
+            rpass.draw(0..6, 0..self.active_slot_count);
         }
-        pass.set_pipeline(&self.render_pipeline);
-        pass.set_bind_group(0, &self.render_bg, &[]);
-        pass.draw(0..6, 0..self.active_slot_count);
-        true
+
+        1
     }
 }
 
-fn create_sim_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("gpu_particles_sim_bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    })
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_sim_bg(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uni: &wgpu::Buffer,
-    particles: &wgpu::Buffer,
-    emitters: &wgpu::Buffer,
-    kernels: &wgpu::Buffer,
-    tile_surface_view: &wgpu::TextureView,
-    voxel_gi_occ_view: &wgpu::TextureView,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("gpu_particles_sim_bg"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: uni.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: particles.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: emitters.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: kernels.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(tile_surface_view) },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(voxel_gi_occ_view) },
-        ],
-    })
+fn rgba_u8_to_f32(c: [u8; 4]) -> [f32; 4] {
+    [
+        srgb_u8_to_linear(c[0]),
+        srgb_u8_to_linear(c[1]),
+        srgb_u8_to_linear(c[2]),
+        c[3] as f32 / 255.0,
+    ]
 }
 
-fn create_sim_pipeline(
-    device: &wgpu::Device,
-    bgl: &wgpu::BindGroupLayout,
-    shader: &wgpu::ShaderModule,
-) -> wgpu::ComputePipeline {
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("gpu_particles_sim_pl"),
-        bind_group_layouts: &[bgl],
-        push_constant_ranges: &[],
-    });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("pass0b_gpu_particles_sim_pipeline"),
-        layout: Some(&pl),
-        module: shader,
-        entry_point: Some("cs_particles_sim"),
-        compilation_options: Default::default(),
-        cache: None,
-    })
-}
-
-fn create_render_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("gpu_particles_render_bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    })
-}
-
-fn create_render_bg(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uni: &wgpu::Buffer,
-    particles: &wgpu::Buffer,
-    palette_lut_view: &wgpu::TextureView,
-    nearest_sampler: &wgpu::Sampler,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("gpu_particles_render_bg"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: uni.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: particles.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(palette_lut_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(nearest_sampler) },
-        ],
-    })
-}
-
-fn create_render_pipeline(
-    device: &wgpu::Device,
-    bgl: &wgpu::BindGroupLayout,
-    shader: &wgpu::ShaderModule,
-) -> wgpu::RenderPipeline {
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("gpu_particles_render_pl"),
-        bind_group_layouts: &[bgl],
-        push_constant_ranges: &[],
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("pass3_gpu_particles_render_pipeline"),
-        layout: Some(&pl),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_particle"),
-            buffers: &[],
-            compilation_options: Default::default(),
+fn buf_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BufferBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
         },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_particle"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                blend: Some(wgpu::BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        multiview: None,
-        cache: None,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gpu_particle_struct_size_and_shaders_validate() {
-        assert_eq!(std::mem::size_of::<GpuParticle>(), 64);
-        crate::validate_wgsl_source("particles_sim.wgsl", include_str!("particles_sim.wgsl"))
-            .expect("particles_sim.wgsl naga validation failed");
-        crate::validate_wgsl_source(
-            "particles_render.wgsl",
-            include_str!("particles_render.wgsl"),
-        )
-        .expect("particles_render.wgsl naga validation failed");
+        count: None,
     }
 }
