@@ -561,32 +561,72 @@ fn build_harbor_backdrop_mesh() -> CpuMesh3D {
 
     // Deep sandy/slate seabed beneath the entire harbor basin so water depth refraction & foam read naturally.
     mesh.push_oriented_box(
-        Vec3::new(0.0, -1.85, 10.0),
+        Vec3::new(0.0, -2.55, 12.0),
         Vec3::new(96.0, 0.35, 64.0),
         0.0,
         [MatLayer::Seabed; 6],
         0,
         0.35,
-        [0.70, 0.76, 0.80],
+        [0.48, 0.56, 0.64],
         0.85,
         0.95,
         0.0,
         ground_eid,
     );
-    // Shallow sandy shelf along the seawall face so shoreline foam & turquoise shallow refraction hug the stone quay.
-    mesh.push_oriented_box(
-        Vec3::new(0.0, -0.78, 2.4),
-        Vec3::new(84.0, 0.56, 3.6),
-        0.0,
-        [MatLayer::Seabed; 6],
-        0,
-        0.4,
-        [0.82, 0.84, 0.78],
-        0.82,
-        0.98,
-        0.0,
-        ground_eid,
-    );
+    // Organic curved sandy shoals hugging the seawall, jetty & breakwater mole (no sharp box step seam).
+    let sandy_shoals: [(f32, f32, f32, f32, [f32; 3]); 7] = [
+        (-8.5, 3.6, -1.08, 4.8, [0.84, 0.85, 0.75]),
+        (-2.6, 3.9, -0.96, 4.4, [0.88, 0.88, 0.77]),
+        (2.4, 3.7, -0.92, 4.2, [0.90, 0.89, 0.78]),
+        (6.4, 4.1, -1.04, 4.0, [0.84, 0.85, 0.76]),
+        (10.6, 6.8, -1.12, 3.8, [0.80, 0.82, 0.75]),
+        (14.5, 6.9, -1.06, 4.0, [0.82, 0.83, 0.75]),
+        (3.2, 6.8, -1.52, 5.4, [0.70, 0.76, 0.72]),
+    ];
+    for &(sx, sz, sy, rad, tint) in &sandy_shoals {
+        mesh.push_cylinder(
+            Vec3::new(sx, sy - 0.85, sz),
+            rad * 1.25,
+            rad * 0.95,
+            rad * 0.55,
+            0.90,
+            12,
+            MatLayer::Seabed,
+            MatLayer::Seabed,
+            0,
+            tint,
+            0.84,
+            0.98,
+            ground_eid,
+        );
+    }
+    // Submerged reef rocks & harbor shoal boulders catching sunlit caustics beneath the surface.
+    let reef_spots: [(f32, f32, f32, f32, [f32; 3]); 7] = [
+        (3.8, 3.4, -0.52, 0.95, [0.46, 0.66, 0.60]),
+        (5.2, 4.6, -0.62, 0.72, [0.58, 0.68, 0.56]),
+        (8.6, 5.4, -0.58, 0.88, [0.42, 0.62, 0.58]),
+        (1.4, 5.8, -0.64, 0.68, [0.56, 0.68, 0.58]),
+        (10.8, 7.6, -0.46, 1.05, [0.44, 0.58, 0.56]),
+        (12.6, 7.4, -0.34, 0.92, [0.48, 0.56, 0.54]),
+        (14.8, 7.2, -0.38, 0.86, [0.46, 0.56, 0.54]),
+    ];
+    for &(rx, rz, ry, rad, tint) in &reef_spots {
+        mesh.push_cylinder(
+            Vec3::new(rx, ry - 0.55, rz),
+            rad * 1.15,
+            rad * 0.92,
+            rad * 0.55,
+            0.65,
+            7,
+            MatLayer::Seabed,
+            MatLayer::Seabed,
+            0,
+            tint,
+            0.72,
+            0.96,
+            ground_eid,
+        );
+    }
 
     // Main elevated warm sandstone/cobble quay terrace (y top = 0.90, spanning wide across frame).
     mesh.push_oriented_box(
@@ -839,11 +879,20 @@ fn build_vox_preview_lights(time_of_day: TimeOfDay) -> Vec<PointLight25D> {
     };
     vec![
         PointLight25D {
-            name: "quay_lantern_center".to_string(),
-            pos: WorldPos25D::new(-0.4, 1.2, 2.4),
-            color_rgb: [1.0, 0.72, 0.32],
-            intensity: 1.15 * mult,
-            radius: 7.5,
+            name: "quay_lantern_post".to_string(),
+            pos: WorldPos25D::new(3.9, 2.15, 2.4),
+            color_rgb: [1.0, 0.74, 0.32],
+            intensity: 1.25 * mult,
+            radius: 8.8,
+            flicker_amp: 0.0,
+            flicker_hz: 0.0,
+        },
+        PointLight25D {
+            name: "jetty_lantern".to_string(),
+            pos: WorldPos25D::new(1.5, 4.4, 2.1),
+            color_rgb: [1.0, 0.72, 0.30],
+            intensity: 1.05 * mult,
+            radius: 7.6,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
@@ -851,35 +900,53 @@ fn build_vox_preview_lights(time_of_day: TimeOfDay) -> Vec<PointLight25D> {
             name: "guildhall_windows".to_string(),
             pos: WorldPos25D::new(-4.8, -1.8, 3.0),
             color_rgb: [1.0, 0.68, 0.28],
-            intensity: 1.05 * mult,
-            radius: 8.0,
+            intensity: 0.95 * mult,
+            radius: 7.8,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
         PointLight25D {
             name: "sailloft_windows".to_string(),
-            pos: WorldPos25D::new(4.2, -2.0, 2.8),
+            pos: WorldPos25D::new(1.8, -1.6, 2.8),
             color_rgb: [1.0, 0.70, 0.30],
-            intensity: 0.95 * mult,
+            intensity: 0.90 * mult,
             radius: 7.5,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
         PointLight25D {
             name: "lighthouse_beacon".to_string(),
-            pos: WorldPos25D::new(11.4, 1.6, 5.6),
+            pos: WorldPos25D::new(13.0, 2.8, 5.8),
             color_rgb: [1.0, 0.84, 0.42],
-            intensity: 1.65 * mult,
-            radius: 12.0,
+            intensity: 1.55 * mult,
+            radius: 11.5,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
         PointLight25D {
-            name: "frigate_stern_lantern".to_string(),
-            pos: WorldPos25D::new(-3.2, 6.2, 2.4),
-            color_rgb: [1.0, 0.74, 0.34],
-            intensity: 1.10 * mult,
-            radius: 8.5,
+            name: "lighthouse_mole_spill".to_string(),
+            pos: WorldPos25D::new(12.4, 7.2, 2.0),
+            color_rgb: [1.0, 0.82, 0.38],
+            intensity: 1.35 * mult,
+            radius: 10.5,
+            flicker_amp: 0.0,
+            flicker_hz: 0.0,
+        },
+        PointLight25D {
+            name: "frigate_bow_lantern".to_string(),
+            pos: WorldPos25D::new(1.6, 7.2, 1.8),
+            color_rgb: [1.0, 0.76, 0.34],
+            intensity: 1.15 * mult,
+            radius: 8.2,
+            flicker_amp: 0.0,
+            flicker_hz: 0.0,
+        },
+        PointLight25D {
+            name: "frigate_hull_lantern".to_string(),
+            pos: WorldPos25D::new(-2.4, 9.8, 1.8),
+            color_rgb: [1.0, 0.72, 0.30],
+            intensity: 1.25 * mult,
+            radius: 9.0,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
@@ -1231,7 +1298,8 @@ pub fn render_vox_turntable_to_png(
     let target_y = world_size[1] * 0.46;
     let base_pitch = opts.pitch_deg.clamp(15.0, 75.0);
 
-    let (cols, rows, presets): (u32, u32, Vec<(&str, f32, f32, f32)>) = if opts.views <= 4 {
+    type TurntablePreset = (&'static str, f32, f32, f32);
+    let (cols, rows, presets): (u32, u32, Vec<TurntablePreset>) = if opts.views <= 4 {
         (
             2,
             2,

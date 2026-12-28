@@ -2683,10 +2683,11 @@ pub fn build_sakura_petals_mesh(
         let drift_x = 0.34 + h1 * 0.26;
         let y_phase = (h1 - time_sec * fall_speed).rem_euclid(1.0);
         let x_phase = (h0 + time_sec * drift_x).rem_euclid(1.0);
-        let z_phase = (h2 + (time_sec * 0.55 + h3 * 6.28).sin() * 0.14).rem_euclid(1.0);
+        let z_phase =
+            (h2 + (time_sec * 0.55 + h3 * std::f32::consts::TAU).sin() * 0.14).rem_euclid(1.0);
 
         let px = center.x + (x_phase - 0.5) * spread.x * 2.0
-            + (time_sec * (1.2 + h2) + h0 * 6.28).sin() * 0.24;
+            + (time_sec * (1.2 + h2) + h0 * std::f32::consts::TAU).sin() * 0.24;
         let py = (center.y + (y_phase - 0.5) * spread.y * 2.0).max(0.22);
         let pz = center.z + (z_phase - 0.5) * spread.z * 2.0;
         let pos = Vec3::new(px, py, pz);

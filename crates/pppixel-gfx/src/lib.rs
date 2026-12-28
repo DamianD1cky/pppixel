@@ -3,6 +3,7 @@ pub mod gbuffer;
 pub mod gpu_particles;
 pub mod mesh_3d;
 pub mod native_ui;
+pub mod ocean_lut;
 pub mod pass_canopy;
 pub mod pass_hd2d;
 pub mod pass_lighting;
@@ -31,6 +32,7 @@ pub use mesh_3d::{
     build_hd2d_material_layers, build_hd2d_scene_meshes, build_sakura_petals_mesh,
     load_gltf_or_glb, sample_hd2d_ground_z, CpuMesh3D, MatLayer, Vertex3D,
 };
+pub use ocean_lut::{build_ocean_currents_rgba8, OCEAN_CURRENTS_SIZE};
 pub use native_ui::{
     ComputedUiElement, FontAtlas, NativeUiPass, NineSliceStyle, PhysicalRect, RichTextSpan, UiNode,
     UiPointerResult, UiPresentationState, UiWidgetKind, BUILTIN_CJK_PIXEL_FONT_BYTES,

@@ -16,6 +16,7 @@ use crate::mesh_3d::{
     build_hd2d_material_layers, build_hd2d_scene_meshes, is_billboard_character, load_gltf_or_glb,
     sample_hd2d_ground_z, CpuMesh3D, Vertex3D, MAT_LAYER_COUNT, MAT_TEX_SIZE,
 };
+use crate::ocean_lut::{build_ocean_currents_rgba8, OCEAN_CURRENTS_SIZE};
 use crate::pass_water_ssr::MAX_WATER_ZONES;
 use crate::vox_loader::{load_vox_mesh, VoxLoadOptions};
 
@@ -121,6 +122,7 @@ struct Water3DUniforms {
     sun_color_pad: [f32; 4],
     sky_ambient_pad: [f32; 4],
     semantic_outline_pad: [f32; 4],
+    mood_params: [f32; 4],
     counts: [u32; 4],
 }
 
@@ -261,6 +263,10 @@ pub struct Hd2DPass {
     water_params_bg: wgpu::BindGroup,
     water_input_bgl: wgpu::BindGroupLayout,
     water_input_bg: wgpu::BindGroup,
+    ocean_currents_tex: wgpu::Texture,
+    ocean_currents_view: wgpu::TextureView,
+    ocean_currents_sampler: wgpu::Sampler,
+    ocean_uploaded: bool,
 
     // Dynamic GPU buffers
     mesh_vb: wgpu::Buffer,
@@ -769,6 +775,33 @@ impl Hd2DPass {
         });
 
         // 5. 3D Water SSR + Emissive Bloom + ACES Tonemap pipeline
+        let ocean_currents_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hd2d.ocean_currents_512"),
+            size: wgpu::Extent3d {
+                width: OCEAN_CURRENTS_SIZE,
+                height: OCEAN_CURRENTS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let ocean_currents_view =
+            ocean_currents_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let ocean_currents_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hd2d.ocean_currents_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
         let water_params_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hd2d.water_params_bgl"),
             entries: &[
@@ -794,6 +827,7 @@ impl Hd2DPass {
                     count: None,
                 },
                 uniform_entry(3, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry(4, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let water_input_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -803,6 +837,13 @@ impl Hd2DPass {
                 tex_2d_entry(1, wgpu::TextureSampleType::Depth),
                 tex_2d_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
                 tex_2d_entry(3, wgpu::TextureSampleType::Uint),
+                tex_2d_entry(4, wgpu::TextureSampleType::Float { filterable: true }),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let water_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -849,6 +890,10 @@ impl Hd2DPass {
                     binding: 3,
                     resource: water_mat_outlines_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: lit_lights_buf.as_entire_binding(),
+                },
             ],
         });
         let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -887,7 +932,13 @@ impl Hd2DPass {
         });
 
         let lit_gbuf_bg = create_lit_gbuf_bg(device, &lit_gbuf_bgl, gbuf, &shadow_view, &shadow_sampler);
-        let water_input_bg = create_water_input_bg(device, &water_input_bgl, gbuf);
+        let water_input_bg = create_water_input_bg(
+            device,
+            &water_input_bgl,
+            gbuf,
+            &ocean_currents_view,
+            &ocean_currents_sampler,
+        );
 
         let init_vcap = 16_384usize;
         let init_icap = 32_768usize;
@@ -946,6 +997,10 @@ impl Hd2DPass {
             water_params_bg,
             water_input_bgl,
             water_input_bg,
+            ocean_currents_tex,
+            ocean_currents_view,
+            ocean_currents_sampler,
+            ocean_uploaded: false,
             mesh_vb,
             mesh_vb_cap: init_vcap,
             mesh_ib,
@@ -980,7 +1035,13 @@ impl Hd2DPass {
             &self.shadow_view,
             &self.shadow_sampler,
         );
-        self.water_input_bg = create_water_input_bg(device, &self.water_input_bgl, gbuf);
+        self.water_input_bg = create_water_input_bg(
+            device,
+            &self.water_input_bgl,
+            gbuf,
+            &self.ocean_currents_view,
+            &self.ocean_currents_sampler,
+        );
     }
 
     pub fn register_gltf_mesh(&mut self, key: impl Into<String>, path: &Path) -> EngineResult<()> {
@@ -1004,10 +1065,34 @@ impl Hd2DPass {
         let shadow_bytes = (SHADOW_MAP_SIZE as u64) * (SHADOW_MAP_SIZE as u64) * 4;
         let mat_bytes =
             (MAT_TEX_SIZE as u64) * (MAT_TEX_SIZE as u64) * (MAT_LAYER_COUNT as u64) * 4 * 2;
-        shadow_bytes + mat_bytes + self.ss_gbuf.vram_bytes()
+        let ocean_bytes = (OCEAN_CURRENTS_SIZE as u64) * (OCEAN_CURRENTS_SIZE as u64) * 4;
+        shadow_bytes + mat_bytes + ocean_bytes + self.ss_gbuf.vram_bytes()
     }
 
     fn ensure_material_atlas_uploaded(&mut self, queue: &wgpu::Queue) {
+        if !self.ocean_uploaded {
+            let ocean_rgba = build_ocean_currents_rgba8();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.ocean_currents_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &ocean_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(OCEAN_CURRENTS_SIZE * 4),
+                    rows_per_image: Some(OCEAN_CURRENTS_SIZE),
+                },
+                wgpu::Extent3d {
+                    width: OCEAN_CURRENTS_SIZE,
+                    height: OCEAN_CURRENTS_SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.ocean_uploaded = true;
+        }
         if self.mat_uploaded {
             return;
         }
@@ -1479,6 +1564,11 @@ impl Hd2DPass {
         // ─── Pass D: 3D Water Plane SSR + Shoreline Foam + Emissive Bloom + Filmic Tonemap ───
         let num_zones = water_zones.len().min(MAX_WATER_ZONES);
         let num_ripples = ripples.len().min(MAX_ACTIVE_RIPPLES);
+        let (night_factor, dusk_factor) = match style.time_of_day {
+            pppixel_core::TimeOfDay::Day => (0.0f32, 0.0f32),
+            pppixel_core::TimeOfDay::Dusk => (0.36f32, 1.0f32),
+            pppixel_core::TimeOfDay::Night => (1.0f32, 0.0f32),
+        };
         let water_u = Water3DUniforms {
             inv_view_proj: persp.inv_view_proj.to_cols_array_2d(),
             view_proj: persp.view_proj.to_cols_array_2d(),
@@ -1497,7 +1587,8 @@ impl Hd2DPass {
                 style.semantic_outline_color[2],
                 0.0,
             ],
-            counts: [num_zones as u32, num_ripples as u32, 0, 0],
+            mood_params: [night_factor, dusk_factor, 1.0, num_lights as f32],
+            counts: [num_zones as u32, num_ripples as u32, num_lights as u32, 0],
         };
         queue.write_buffer(&self.water_uniform_buf, 0, bytemuck::bytes_of(&water_u));
         queue.write_buffer(
@@ -1759,6 +1850,8 @@ fn create_water_input_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     gbuf: &StageGBuffer,
+    ocean_view: &wgpu::TextureView,
+    ocean_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("hd2d.water_input_bg"),
@@ -1779,6 +1872,14 @@ fn create_water_input_bg(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(&gbuf.rt_entity_id_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(ocean_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(ocean_sampler),
             },
         ],
     })

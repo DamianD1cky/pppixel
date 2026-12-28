@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "pkg"
@@ -8,7 +8,7 @@
   #define OutputDir "release-artifacts"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "PPPixel-Setup-v0.2.0-x86_64"
+  #define OutputBaseFilename "PPPixel-Setup-v0.3.0-x86_64"
 #endif
 
 [Setup]

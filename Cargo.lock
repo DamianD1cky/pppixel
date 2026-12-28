@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-baker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asefile",
  "glam",
@@ -2122,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "image 0.25.10",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-gfx"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-player"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pollster",
  "pppixel-core",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gilrs",
  "glam",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-script"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "mlua",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "pppixel-studio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "egui",
  "egui-wgpu",

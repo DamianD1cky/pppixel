@@ -6,11 +6,21 @@ struct Water3DUniforms {
     sun_color_pad: vec4<f32>,
     sky_ambient_pad: vec4<f32>,
     semantic_outline_pad: vec4<f32>,
-    counts: vec4<u32>,           // x = num_zones, y = num_ripples
+    mood_params: vec4<f32>,      // x = night (0..1), y = dusk (0..1), z = wave_scale, w = num_lights
+    counts: vec4<u32>,           // x = num_zones, y = num_ripples, z = num_lights
 };
 
 struct MaterialOutlineTableGpu {
     mats: array<vec4<f32>, 256>, // rgb = linear outline_color, w = edge_highlight
+};
+
+struct PointLight3DGpu {
+    pos_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+};
+
+struct PointLights3DUniforms {
+    lights: array<PointLight3DGpu, 32>,
 };
 
 struct GerstnerWaveGpu {
@@ -35,13 +45,110 @@ struct WaterRippleGpu {
 @group(0) @binding(1) var<storage, read> water_zones: array<WaterZoneGpu>;
 @group(0) @binding(2) var<storage, read> water_ripples: array<WaterRippleGpu>;
 @group(0) @binding(3) var<uniform> u_mat_outlines: MaterialOutlineTableGpu;
+@group(0) @binding(4) var<uniform> u_lights: PointLights3DUniforms;
 
 @group(1) @binding(0) var tex_lit: texture_2d<f32>;
 @group(1) @binding(1) var tex_depth: texture_depth_2d;
 @group(1) @binding(2) var tex_normal_mat: texture_2d<f32>;
 @group(1) @binding(3) var tex_entity_id: texture_2d<u32>;
+@group(1) @binding(4) var tex_ocean_currents: texture_2d<f32>;
+@group(1) @binding(5) var samp_ocean: sampler;
 
 const TAU: f32 = 6.28318530718;
+
+fn ocean_field(point: vec2<f32>) -> vec4<f32> {
+    let s = textureSampleLevel(tex_ocean_currents, samp_ocean, point / 512.0, 0.0);
+    return s * vec4<f32>(2.0, 2.0, 2.0, 1.0) - vec4<f32>(1.0, 1.0, 1.0, 0.0);
+}
+
+fn lagoon_srgb(level: f32) -> vec3<f32> {
+    let deep = mix(
+        vec3<f32>(0.014, 0.075, 0.235),
+        vec3<f32>(0.018, 0.205, 0.455),
+        smoothstep(-0.10, 0.32, level),
+    );
+    let coast = mix(
+        vec3<f32>(0.014, 0.320, 0.540),
+        vec3<f32>(0.028, 0.565, 0.640),
+        smoothstep(0.36, 0.74, level),
+    );
+    let shoal = mix(
+        vec3<f32>(0.095, 0.745, 0.695),
+        vec3<f32>(0.675, 0.860, 0.695),
+        smoothstep(0.80, 1.12, level),
+    );
+    return mix(
+        mix(deep, coast, smoothstep(0.22, 0.50, level)),
+        shoal,
+        smoothstep(0.72, 0.95, level),
+    );
+}
+
+fn linear_to_srgb_vec(c: vec3<f32>) -> vec3<f32> {
+    let clamped = max(c, vec3<f32>(0.0));
+    let lo = clamped * 12.92;
+    let hi = pow(clamped, vec3<f32>(1.0 / 2.4)) * 1.055 - vec3<f32>(0.055);
+    return select(hi, lo, clamped <= vec3<f32>(0.0031308));
+}
+
+fn srgb_to_linear_vec(c: vec3<f32>) -> vec3<f32> {
+    let clamped = max(c, vec3<f32>(0.0));
+    let lo = clamped / 12.92;
+    let hi = pow((clamped + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, clamped <= vec3<f32>(0.04045));
+}
+
+/// Estimates distance (in water-edge pixel units, ~0..22) to the nearest emerged 3D geometry
+/// (quay sea-wall, pier pilings, ship hulls, rocks) so surging foam collars & wave rings hug all 3D shapes!
+fn estimate_shore_dist(
+    px: vec2<i32>,
+    dims: vec2<i32>,
+    dims_f: vec2<f32>,
+    water_z: f32,
+    sub_depth: f32,
+) -> vec2<f32> {
+    var min_dist = 24.0;
+    var hit_body = 0.0;
+    var dirs = array<vec2<f32>, 8>(
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(-1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, -1.0),
+        vec2<f32>(0.707, 0.707),
+        vec2<f32>(-0.707, 0.707),
+        vec2<f32>(0.707, -0.707),
+        vec2<f32>(-0.707, -0.707),
+    );
+    let scale = max(dims_f.y / 720.0, 0.65);
+    var radii = array<f32, 5>(2.0, 5.0, 9.0, 14.0, 20.0);
+    for (var ri = 0; ri < 5; ri = ri + 1) {
+        let r = radii[ri];
+        if (r >= min_dist) {
+            break;
+        }
+        let r_px = r * scale;
+        for (var di = 0; di < 8; di = di + 1) {
+            let sp = clamp(px + vec2<i32>(round(dirs[di] * r_px)), vec2<i32>(0), dims - vec2<i32>(1));
+            let sd = textureLoad(tex_depth, sp, 0);
+            if (sd >= 0.9995) {
+                continue;
+            }
+            let s_uv = (vec2<f32>(sp) + vec2<f32>(0.5)) / dims_f;
+            let s_ndc = vec2<f32>(s_uv.x * 2.0 - 1.0, 1.0 - s_uv.y * 2.0);
+            let s_pos = unproject_world(s_ndc, sd);
+            if (s_pos.y > water_z - 0.025) {
+                min_dist = min(min_dist, r);
+                let seid = textureLoad(tex_entity_id, sp, 0).x;
+                let slayer = (seid >> 24u) & 127u;
+                if (slayer != 0u) {
+                    hit_body = 1.0;
+                }
+            }
+        }
+    }
+    let depth_shore = clamp(sub_depth * 26.0, 0.0, 24.0);
+    return vec2<f32>(min(min_dist, depth_shore), hit_body);
+}
 
 fn decode_oct_normal(rg: vec2<f32>) -> vec3<f32> {
     let f = rg * 2.0 - vec2<f32>(1.0);
@@ -159,10 +266,13 @@ fn fs_water_post_3d(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4
     let time_sec = u_water.cam_eye_time.w;
     let num_zones = min(u_water.counts.x, 16u);
     var is_water_px = false;
+    var water_srgb_out = vec3<f32>(0.0);
     var water_level = -1e5;
     if (num_zones > 0u) {
         water_level = water_zones[0].deep_color_z.w;
     }
+    let night = clamp(u_water.mood_params.x, 0.0, 1.0);
+    let dusk = clamp(u_water.mood_params.y, 0.0, 1.0);
 
     for (var zi = 0u; zi < num_zones; zi = zi + 1u) {
         let z = water_zones[zi];
@@ -172,26 +282,147 @@ fn fs_water_post_3d(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4
             if (t_hit > 0.0 && t_hit < opaque_dist) {
                 let hit = ray_origin + ray_dir * t_hit;
                 // Extend slightly beyond zone bounds along the open harbor horizon (+Z / +/-X)
-                if (hit.x >= z.bounds_xy.x - 16.0 && hit.x <= z.bounds_xy.z + 16.0
-                    && hit.z >= z.bounds_xy.y && hit.z <= z.bounds_xy.w + 16.0)
+                if (hit.x >= z.bounds_xy.x - 24.0 && hit.x <= z.bounds_xy.z + 24.0
+                    && hit.z >= z.bounds_xy.y - 2.0 && hit.z <= z.bounds_xy.w + 24.0)
                 {
                     let water_n = eval_water_normal_3d(z, hit.xz, time_sec);
                     let sub_depth = max(wz - opaque_pos.y, 0.0);
-                    let shallow_t = exp(-sub_depth * 1.85);
-                    // Richer dusk harbor navy-teal depth absorption
-                    let deep_dusk = z.deep_color_z.rgb * vec3<f32>(0.78, 0.84, 0.96);
-                    let shallow_dusk = z.shallow_refl.rgb * vec3<f32>(0.72, 0.84, 0.90);
-                    let water_tint = mix(deep_dusk, shallow_dusk, shallow_t);
 
-                    // Refracted seabed / submerged pilings softly visible through shallow water
-                    let refracted = mix(water_tint, color * vec3<f32>(0.42, 0.64, 0.74), shallow_t * 0.34);
+                    // 1) Multi-octave domain-warped ocean currents field (Breakwater sea.js / harbor-vox.js parity!)
+                    let pos = hit.xz * 14.5;
+                    let drift = time_sec * vec2<f32>(4.2, -2.8);
+                    let roll = ocean_field(pos * 1.12 + drift);
+                    let cross_sea = ocean_field(pos * vec2<f32>(1.46, 1.22) - drift.yx * 1.38 + vec2<f32>(118.0, 224.0));
+                    let bend = vec2<f32>(cross_sea.x, roll.x) * 5.8 + vec2<f32>(roll.y, cross_sea.y) * 1.05;
+                    let wind = vec2<f32>(pos.x - pos.y * 0.17, pos.y + pos.x * 0.25);
+                    let chop = ocean_field(wind * 1.92 + vec2<f32>(5.4, 3.5) * time_sec + bend);
+                    let fine = ocean_field(wind * vec2<f32>(4.8, 3.7) - drift * 1.20 + bend * 1.8);
+                    let capillary = ocean_field(wind * vec2<f32>(9.3, 7.2) + drift * 1.60 + bend * 2.1);
 
-                    // 3D Screen-Space Planar Reflection raymarch (reflects pier, boats, lanterns & tavern!)
-                    let refl_dir = normalize(reflect(ray_dir, normalize(mix(vec3<f32>(0.0, 1.0, 0.0), water_n, 0.35))));
-                    var refl_col = mix(u_water.sky_ambient_pad.rgb * 0.55, u_water.sun_color_pad.rgb * 0.45, 0.35);
+                    let low = roll.y * 0.51 + cross_sea.y * 0.36 + chop.y * 0.31;
+                    let high = fine.y * 0.57 + fine.z * 0.44 + capillary.z * 0.34;
+                    let swell = low + 0.31 * high;
+                    let deflect = bend * 0.30 + vec2<f32>(low + 0.14 * chop.z, cross_sea.z * 0.20 - roll.y) * 1.12;
+
+                    // 2) True 3D shoreline & ship waterline distance field
+                    let shore_info = estimate_shore_dist(px, dims, dims_f, wz, sub_depth);
+                    let shore = shore_info.x;
+                    let near_body = shore_info.y;
+
+                    // 3) 3D Bathymetry -> turquoise lagoon shallows, sapphire bay, cobalt outer sea
+                    let warped_z = (hit.z - z.bounds_xy.y) + 1.45 * roll.x + 0.62 * cross_sea.y;
+                    let cove_slope = exp(-max(warped_z, 0.0) * 0.19);
+                    let raw_depth_norm = exp(-sub_depth * 0.88);
+                    let depth_norm = mix(cove_slope, raw_depth_norm, 0.50);
+                    let outer_sea = smoothstep(5.2, 18.5, warped_z);
+                    let coast_lift = 1.0 - smoothstep(1.5, 14.0, shore);
+                    let bathy = clamp(
+                        0.10 + depth_norm * 0.78 + coast_lift * 0.14 - outer_sea * 0.42 + 0.055 * roll.x,
+                        -0.08,
+                        1.08,
+                    );
+                    let shallow = smoothstep(0.36, 0.88, bathy);
+                    let shelf = smoothstep(0.24, 0.64, bathy);
+                    var wcol = lagoon_srgb(bathy + 0.065 * roll.x + 0.045 * low);
+
+                    // 4) Wave-refracted seabed / submerged pilings & sand ripples visible through clear shallow water
+                    let refr_px = clamp(
+                        px + vec2<i32>(round(deflect * 0.95 + vec2<f32>(chop.x, fine.z) * 1.15)),
+                        vec2<i32>(0),
+                        dims - vec2<i32>(1),
+                    );
+                    let refr_d = textureLoad(tex_depth, refr_px, 0);
+                    if (refr_d < 0.9995) {
+                        let r_uv = (vec2<f32>(refr_px) + vec2<f32>(0.5)) / dims_f;
+                        let r_ndc = vec2<f32>(r_uv.x * 2.0 - 1.0, 1.0 - r_uv.y * 2.0);
+                        let r_pos = unproject_world(r_ndc, refr_d);
+                        if (r_pos.y < wz + 0.05) {
+                            let bed_srgb = linear_to_srgb_vec(filmic_tonemap(textureLoad(tex_lit, refr_px, 0).rgb));
+                            let sand_ripple = sin(pos.y * 0.34 + pos.x * 0.08 + roll.x * 4.5);
+                            let seafloor = bed_srgb * vec3<f32>(0.90, 0.98, 0.94)
+                                + vec3<f32>(0.0, 0.032, 0.085)
+                                + vec3<f32>(0.045, 0.038, 0.018) * (sand_ripple + 0.2) * shallow;
+                            let bed_vis = exp(-max(wz - r_pos.y, 0.0) * 1.35) * (0.55 + 0.45 * cove_slope) * (0.72 + 0.14 * chop.x);
+                            wcol = mix(wcol, seafloor, clamp(bed_vis * (0.36 + 0.48 * shallow), 0.0, 0.82));
+                        }
+                    }
+
+                    // 5) Dual-layer animated Voronoi sun caustics shimmering across sunlit shallow water & bay shelf
+                    let caustic_mask = smoothstep(0.32, 0.78, bathy);
+                    if (caustic_mask > 0.005) {
+                        let light_pos = pos + deflect * 0.72 + vec2<f32>(chop.y, roll.y) * 1.25 + vec2<f32>(roll.x, cross_sea.y) * 2.4;
+                        let rays = ocean_field(light_pos * 2.15 + drift * 0.45);
+                        let prism = ocean_field(light_pos.yx * 2.95 - drift * 0.74 + 2.8 * vec2<f32>(roll.x, cross_sea.x));
+                        let caustic = 1.0 - smoothstep(0.008, 0.115, rays.a);
+                        let glimmer = 1.0 - smoothstep(0.0, 0.078, prism.a);
+                        let network = caustic * (0.54 + 0.48 * prism.x) + glimmer * (0.26 + 0.36 * rays.x);
+                        let lens = smoothstep(0.05, 0.88, shallow * 0.74 + shelf * 0.26 + rays.x * 0.42 + 0.20 * roll.x);
+                        wcol += vec3<f32>(0.18, 0.16, 0.095) * (network + max(0.0, 0.20 - rays.a) * 0.46) * lens * caustic_mask * (0.48 + 0.50 * shallow);
+                    }
+
+                    // 6) Crisp 7-step quantized pixel-styled wave facets, glowing wave rims & sunpath sparkles
+                    let w_shadow = smoothstep(0.13, 0.50, -swell);
+                    let w_slope = smoothstep(0.14, 0.56, swell);
+                    let rim = smoothstep(0.35, 0.59, swell + 0.13 * fine.z + 0.11 * capillary.y);
+                    let facets = floor(7.0 * (w_slope - w_shadow) + 0.5) / 7.0;
+                    wcol += vec3<f32>(0.036, 0.082, 0.092) * facets + vec3<f32>(0.012, 0.034, 0.040) * high;
+                    wcol += vec3<f32>(0.20, 0.26, 0.28) * rim * (0.52 + 0.62 * chop.x);
+
+                    let sun_axis = uv.x - 0.68 + (uv.y - 0.28) * 0.30 + 0.09 * roll.x;
+                    let sunpath = exp(-sun_axis * sun_axis * 13.0) * (1.0 - smoothstep(0.15, 0.96, uv.y));
+                    let shimmer = 0.52 * high + 0.37 * low + 0.35 * capillary.y + 0.16 * chop.z;
+                    let spark = smoothstep(0.54, 0.77, shimmer + 0.22 * sunpath);
+                    let sun_tint = mix(vec3<f32>(1.0, 0.96, 0.78), vec3<f32>(1.0, 0.68, 0.38), dusk);
+                    wcol += sunpath * mix(vec3<f32>(0.10, 0.12, 0.09), vec3<f32>(0.18, 0.09, 0.04), dusk) * (0.78 + high);
+                    wcol += sun_tint * (spark * (0.16 + 0.78 * sunpath) + 0.19 * rim * sunpath);
+
+                    // 7) Rolling ocean swell breakers (tide.js wave fronts rolling in from outer sea!)
+                    let foam_col = mix(
+                        vec3<f32>(0.95, 1.0, 0.985),
+                        vec3<f32>(0.76, 0.88, 0.98),
+                        night * 0.85,
+                    );
+                    let wave_curve = hit.x * 0.17 + 0.95 * sin(hit.x * 0.38 + time_sec * 1.1) + 0.38 * cos(hit.x * 0.82 - time_sec * 1.5);
+                    let wave_period = 6.1;
+                    let wave_phase = fract((hit.z - wave_curve + time_sec * 1.35 + 1.2) / wave_period) * wave_period - wave_period * 0.5;
+                    let wave_dist = wave_phase * 14.0;
+                    let open_mask = smoothstep(2.4, 8.8, shore) * smoothstep(2.6, 7.6, warped_z);
+                    let surge_denom = select(50.0, 26.0, wave_dist > 0.0);
+                    let surge = exp(-abs(wave_dist) / surge_denom) * (1.0 - smoothstep(42.0, 56.0, abs(wave_dist))) * open_mask;
+                    var wave_foam_amt = 0.0;
+                    if (surge > 0.02) {
+                        let crest = wave_dist + 8.0 * roll.x + 5.5 * low + 3.0 * chop.z;
+                        let rough = high + 0.48 * capillary.x + 0.52 * chop.x;
+                        let b_foam = smoothstep(0.56, 0.94, 0.78 - abs(crest) * 0.050 + 0.58 * rough);
+                        let curl = (1.0 - smoothstep(1.0, 7.2, abs(crest - 1.0))) * (0.66 + 0.62 * high);
+                        let whitecap = clamp(max(curl, b_foam) + smoothstep(0.50, 0.88, surge * (0.55 + rough)) * 0.44, 0.0, 1.0);
+                        let breaker = mix(
+                            vec3<f32>(0.008, 0.21, 0.39),
+                            vec3<f32>(0.020, 0.72, 0.80),
+                            smoothstep(-0.88, 0.32, -crest * 0.09 + 0.14 * rough),
+                        ) + vec3<f32>(0.044, 0.084, 0.098) * facets;
+                        wcol = mix(wcol, breaker, clamp(surge * 0.78, 0.0, 0.85));
+                        let bubbles = max(0.0, surge - 0.18) * smoothstep(0.32, 0.66, capillary.z + 0.30 * high);
+                        wave_foam_amt = clamp((whitecap * 0.82 + bubbles) * surge * 1.10, 0.0, 0.90);
+                        wcol = mix(wcol, foam_col, wave_foam_amt);
+                    }
+
+                    // 8) Contact shadow under ship hulls & stone seawalls
+                    let shadow_edge = shore - 1.8 * roll.x - 1.2 * low;
+                    let contact_shadow = mix(
+                        vec3<f32>(0.54, 0.68, 0.78),
+                        vec3<f32>(1.0),
+                        smoothstep(0.5, 6.5, shadow_edge),
+                    );
+                    wcol *= contact_shadow;
+
+                    // 9) Wave-warped 3D Screen-Space Planar Reflection (reflects guildhall, lighthouse, boats & lanterns!)
+                    let refl_dir = normalize(reflect(ray_dir, normalize(mix(vec3<f32>(0.0, 1.0, 0.0), water_n, 0.28))));
+                    var refl_col = vec3<f32>(0.0);
                     var refl_hit = 0.0;
-                    for (var step_i = 1; step_i <= 16; step_i = step_i + 1) {
-                        let step_d = f32(step_i) * 0.42;
+                    var refl_em = 0.0;
+                    for (var step_i = 1; step_i <= 20; step_i = step_i + 1) {
+                        let step_d = f32(step_i) * 0.40;
                         let sp_w = hit + refl_dir * step_d;
                         let sp_clip = u_water.view_proj * vec4<f32>(sp_w, 1.0);
                         if (sp_clip.w <= 0.05) {
@@ -205,41 +436,113 @@ fn fs_water_post_3d(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4
                         let sp_px = clamp(vec2<i32>(sp_uv * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
                         let scene_d = textureLoad(tex_depth, sp_px, 0);
                         if (scene_d < sp_ndc.z && scene_d < 0.999) {
-                            let wave_shift = i32(round(sin(hit.z * 9.0 + time_sec * 3.0) * 1.4));
-                            let sample_px = clamp(sp_px + vec2<i32>(wave_shift, 0), vec2<i32>(0), dims - vec2<i32>(1));
-                            refl_col = textureLoad(tex_lit, sample_px, 0).rgb;
-                            refl_hit = clamp(1.0 - f32(step_i) / 18.0, 0.25, 0.92);
+                            let warp_x = round((swell * 2.4 + 1.5 * high + 1.4 * sin(pos.y * 0.32 + time_sec * 2.3)) * (0.4 + f32(step_i) * 0.10));
+                            let warp_y = round((chop.y * 1.0 + fine.z * 0.85) * (0.3 + f32(step_i) * 0.06));
+                            let sample_px = clamp(sp_px + vec2<i32>(i32(warp_x), i32(warp_y)), vec2<i32>(0), dims - vec2<i32>(1));
+                            refl_col = linear_to_srgb_vec(filmic_tonemap(textureLoad(tex_lit, sample_px, 0).rgb));
+                            refl_em = textureLoad(tex_normal_mat, sample_px, 0).w;
+                            refl_hit = clamp(1.0 - f32(step_i) / 22.0, 0.18, 0.88);
                             break;
                         }
                     }
+                    if (refl_hit > 0.01) {
+                        let refl_tint = select(
+                            refl_col * vec3<f32>(0.48, 0.60, 0.70),
+                            refl_col * mix(1.08, 1.55, night),
+                            refl_em > 0.35,
+                        );
+                        let refl_fade = select(refl_hit * (0.48 + 0.18 * high), 0.82, refl_em > 0.35);
+                        wcol = mix(wcol, refl_tint, clamp(refl_fade * z.shallow_refl.w, 0.0, 0.72));
+                    }
 
-                    let view_dir = -ray_dir;
-                    let fresnel = clamp(0.28 + 0.62 * pow(1.0 - max(dot(water_n, view_dir), 0.0), 2.5), 0.25, 0.90);
-                    let refl_w = clamp(z.shallow_refl.w * fresnel * max(refl_hit, 0.22), 0.0, 0.78);
+                    // 10) Surging multi-ring shoreline & ship-waterline foam collars (harbor-vox.js / tide.js parity!)
+                    let wash = shore + 1.55 * low + 0.56 * high - 0.95 * sin(time_sec * 2.4 + pos.x * 0.19);
+                    let fizz = 0.56 * fine.y + 0.62 * capillary.z + 0.42 * capillary.y;
+                    let ring_wave = (wash - time_sec * 2.0) - floor((wash - time_sec * 2.0) / 5.6) * 5.6;
+                    let ring = 1.0 - smoothstep(0.24, 1.38, abs(ring_wave - 2.0));
+                    let collar_boost = mix(1.0, 1.25, near_body);
+                    let spume = (1.0 - smoothstep(0.0, 4.6 * collar_boost, wash)) * (0.56 + fizz)
+                        + ring * (1.0 - smoothstep(0.0, 13.5 * collar_boost, shore)) * (0.50 + 0.74 * fizz);
+                    let aerated_col = mix(vec3<f32>(0.14, 0.84, 0.89), vec3<f32>(0.08, 0.25, 0.39), night);
+                    wcol = mix(wcol, aerated_col, 0.34 * (1.0 - smoothstep(0.8, 7.2, wash)));
+                    let collar_foam_amt = clamp(smoothstep(0.16, 0.92, spume), 0.0, 0.95);
+                    wcol = mix(wcol, foam_col, collar_foam_amt);
 
-                    // Crisp pixel-art wave crests & dusk sunset glints
-                    let band_a = sin(hit.z * 9.2 + sin(hit.x * 1.9 + time_sec * 1.4) * 1.5 - time_sec * 2.1);
-                    let band_b = sin(hit.x * 4.2 - hit.z * 5.8 + time_sec * 1.8);
-                    let crest = step(0.84, band_a * 0.65 + band_b * 0.35);
-                    let sun_dir = normalize(u_water.sun_dir_bloom.xyz);
-                    let half_v = normalize(sun_dir + view_dir);
-                    let sun_glint = pow(max(dot(water_n, half_v), 0.0), 64.0) * 0.95;
+                    // 11) Day / Dusk / Night ocean physical grading
+                    if (dusk > 0.01) {
+                        let dusk_sea = wcol * vec3<f32>(0.88, 0.72, 0.76)
+                            + vec3<f32>(0.06, 0.025, 0.035) * (0.45 + 0.55 * rim);
+                        wcol = mix(wcol, dusk_sea, dusk * 0.58);
+                    }
+                    if (night > 0.01) {
+                        var night_sea = wcol * vec3<f32>(0.19, 0.255, 0.385) + vec3<f32>(0.008, 0.028, 0.072);
+                        night_sea += vec3<f32>(0.058, 0.098, 0.138) * (cross_sea.x * 0.55 + 0.45 * facets + rim * 0.88);
+                        night_sea += vec3<f32>(0.17, 0.24, 0.32) * smoothstep(0.46, 0.84, shimmer + 0.28 * low);
+                        // Soft moonlit silver-blue highlight on shoreline collars & curling wave foam
+                        night_sea += vec3<f32>(0.16, 0.23, 0.32) * max(collar_foam_amt * 0.75, wave_foam_amt * 0.55);
+                        wcol = mix(wcol, night_sea, night);
+                    }
 
-                    var water_col = mix(refracted * (0.92 + band_a * 0.07 + crest * 0.12), refl_col, refl_w);
-                    water_col += u_water.sun_color_pad.rgb * (sun_glint + crest * 0.06);
+                    // 12) Shimmering broken-gold water light columns cast by 3D lighthouse & harbor lanterns!
+                    let glow_power = mix(0.16, 1.48, max(night, dusk * 0.78));
+                    let num_lights = min(u_water.counts.z, 32u);
+                    for (var li = 0u; li < num_lights; li = li + 1u) {
+                        let l = u_lights.lights[li];
+                        if (l.color_intensity.w <= 0.05) {
+                            continue;
+                        }
+                        let l_clip = u_water.view_proj * vec4<f32>(l.pos_radius.x, wz + 0.18, l.pos_radius.z, 1.0);
+                        if (l_clip.w <= 0.05) {
+                            continue;
+                        }
+                        let l_ndc = l_clip.xyz / l_clip.w;
+                        let l_uv = vec2<f32>(l_ndc.x * 0.5 + 0.5, 0.5 - l_ndc.y * 0.5);
+                        let delta = (uv - l_uv) * dims_f;
+                        let d_scale = max(dims_f.y / 600.0, 0.65);
+                        let max_reach = clamp(l.pos_radius.w * 26.0, 145.0, 340.0) * d_scale;
+                        let strength = clamp(l.color_intensity.w * 0.52, 0.18, 1.45);
+                        // Soft warm pool right around waterfront lamps
+                        let l_xz_dist = length(hit.xz - vec2<f32>(l.pos_radius.x, l.pos_radius.z));
+                        let pool = exp(-(l_xz_dist * l_xz_dist) / max(l.pos_radius.w * l.pos_radius.w * 0.28, 3.0));
+                        if (pool > 0.01) {
+                            let pool_rip = smoothstep(0.08, 0.68, 0.42 + 0.48 * high + 0.36 * chop.y);
+                            wcol += l.color_intensity.rgb * vec3<f32>(0.55, 0.38, 0.14) * pool * pool_rip * glow_power * strength * 0.45;
+                        }
+                        if (delta.y > -6.0 * d_scale && delta.y < max_reach && abs(delta.x) < 92.0 * d_scale) {
+                            let dy = max(delta.y, 0.0);
+                            let spread = (10.0 + (dy / d_scale) * 0.24) * d_scale;
+                            let stagger = 0.58 * sin(dy * 0.24 + time_sec * 3.1) + 0.74 * fine.z + 0.56 * high;
+                            let strand = (delta.x + spread * stagger) / spread;
+                            let heat = exp(-strand * strand * 1.42) * (1.0 - smoothstep(14.0 * d_scale, max_reach, dy));
+                            let broken = 0.54 * chop.y + 0.56 * capillary.z + 0.48 * fine.y + 0.34 * sin(dy * 0.48 - time_sec * 5.2);
+                            let bars = smoothstep(0.16, 0.62, broken);
+                            let amber = mix(
+                                vec3<f32>(0.22, 0.075, 0.015),
+                                l.color_intensity.rgb * vec3<f32>(1.65, 1.32, 0.78),
+                                bars,
+                            );
+                            wcol += amber * heat * (0.32 + 0.85 * bars) * glow_power * strength * (0.90 + 0.10 * sin(time_sec * 3.4 + f32(li) * 1.7));
+                        }
+                    }
 
-                    // Organic 3D shoreline foam automatically hugging the sea-wall, pier pilings & boats!
-                    let foam_w = min(max(z.params.y * 0.72, 0.10), 0.22);
-                    let wave_mod = 0.72 + 0.28 * sin(hit.x * 6.5 + hit.z * 5.0 + time_sec * 2.2);
-                    let foam_t = clamp(1.0 - sub_depth / (foam_w * wave_mod), 0.0, 1.0);
-                    let dither = step(0.20, fract(sin(dot(vec2<f32>(f32(px.x), f32(px.y)), vec2<f32>(12.9898, 78.233))) * 43758.5453));
-                    let foam = smoothstep(0.18, 0.88, foam_t) * (0.38 + 0.30 * dither);
-                    water_col = mix(water_col, vec3<f32>(0.84, 0.92, 0.96), foam);
-
-                    color = water_col;
+                    // Subtle pixel-art palette quantization (86 levels, Breakwater tide.js signature!)
+                    water_srgb_out = floor(clamp(wcol, vec3<f32>(0.0), vec3<f32>(1.0)) * 86.0 + 0.5) / 86.0;
                     is_water_px = true;
                     break;
                 }
+            }
+        }
+    }
+
+    // Wet waterline darkening on stone quay walls, pilings & ship hulls just above the water surface
+    if (!is_water_px && num_zones > 0u && depth < 0.9995) {
+        let h_above = opaque_pos.y - water_level;
+        if (h_above > -0.05 && h_above < 0.42) {
+            let nm_w = textureLoad(tex_normal_mat, px, 0);
+            if (nm_w.w < 0.30) {
+                let wet_h = h_above - (0.04 + 0.03 * sin(opaque_pos.x * 3.8 + time_sec * 2.4));
+                let wet_dark = mix(vec3<f32>(0.54, 0.70, 0.78), vec3<f32>(1.0), smoothstep(0.0, 0.34, wet_h));
+                color *= wet_dark;
             }
         }
     }
@@ -336,6 +639,10 @@ fn fs_water_post_3d(@builtin(position) clip_pos: vec4<f32>) -> @location(0) vec4
     }
 
     color += sample_emissive_bloom(px, dims);
-    let mapped = filmic_tonemap(color);
+    var mapped = filmic_tonemap(color);
+    if (is_water_px) {
+        let bloom_srgb = linear_to_srgb_vec(sample_emissive_bloom(px, dims) * 0.45);
+        mapped = srgb_to_linear_vec(clamp(water_srgb_out + bloom_srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
     return vec4<f32>(mapped, 1.0);
 }
