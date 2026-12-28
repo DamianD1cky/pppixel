@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use pppixel_core::{
-    BodyKind, Collider2D, EntityPlacement, Facing8, InputFrame, ProjectManifestV5,
-    ProjectSceneEntry, SceneDocument, TimeOfDay, WorldPos25D,
+    BodyKind, Collider2D, EntityPlacement, Facing8, InputFrame, OceanSurfaceConfig,
+    ProjectManifestV5, ProjectSceneEntry, SceneDocument, TimeOfDay, ViewportTransform,
+    WaterZone25D, WorldPos25D,
 };
 use pppixel_runtime::{PakVfs, ProjectSource, ProjectStore, RuntimeEngine};
 use pppixel_studio::{export_desktop_pppak_v3, LogLevel, SceneCommand, StudioSession};
@@ -148,6 +149,87 @@ fn studio_v5_incremental_undo_redo_sha256_hot_reload_and_pppak_export() {
     let vfs = PakVfs::from_file(&exported.pak_path).unwrap();
     let rt = RuntimeEngine::load_from_source(&ProjectSource::Pak(vfs), 42).unwrap();
     assert_eq!(rt.project.project_name, "StudioV5Test");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn studio_water_zone_ocean_sliders_undo_redo_and_ui_smoke() {
+    let root = temp_project("water_ocean_ui");
+    seed_project(&root);
+
+    let mut session = StudioSession::open(&root).unwrap();
+    assert!(session.engine.scene.water_zones.is_empty());
+
+    // 1. Add WaterZone via SceneCommand and verify live preview keeps playback time intact
+    let zid = session.next_water_zone_id();
+    let zone = WaterZone25D {
+        name: "harbor_basin".into(),
+        ..Default::default()
+    };
+    session.engine.time_sec = 2.5;
+    session.apply_command(SceneCommand::AddWaterZone {
+        zone_id: zid,
+        zone: zone.clone(),
+    });
+    assert_eq!(session.selected_water_zone_id, Some(zid));
+    assert!((session.engine.time_sec - 2.5).abs() < 1e-6);
+
+    // 2. Live slider preview + coalesced SetWaterOcean Undo / Redo
+    let before = zone.ocean.clone();
+    let storm = OceanSurfaceConfig {
+        pixel_grid_size: 0.064,
+        dither_strength: 1.2,
+        palette_steps: 20.0,
+        bathy_steps: 12.0,
+        wave_period: 5.0,
+        wave_cycle_sec: 3.5,
+        shore_crash_strength: 1.8,
+        wall_splash_height: 0.65,
+    };
+    session.preview_water_ocean(zid, storm.clone());
+    assert_eq!(session.engine.scene.water_zones[&zid].ocean, storm);
+    assert!((session.engine.time_sec - 2.5).abs() < 1e-6);
+
+    session.apply_command(SceneCommand::SetWaterOcean {
+        zone_id: zid,
+        before: before.clone(),
+        after: storm.clone(),
+    });
+    assert!(session.undo());
+    assert_eq!(session.engine.scene.water_zones[&zid].ocean, before);
+    assert!(session.redo());
+    assert_eq!(session.engine.scene.water_zones[&zid].ocean, storm);
+
+    // 3. Persist scene and verify OceanSurfaceConfig round-trips on reload
+    session.save_scene().unwrap();
+    let reloaded = StudioSession::open(&root).unwrap();
+    assert_eq!(reloaded.engine.scene.water_zones[&zid].ocean, storm);
+
+    // 4. Headless egui smoke test of Studio inspector with ocean sliders
+    let ctx = egui::Context::default();
+    let viewport = ViewportTransform::new(
+        session.engine.scene.camera_config.clone(),
+        session.engine.sim.camera_pos,
+        1280,
+        720,
+    );
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1440.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _out = ctx.run(raw_input, |ctx| {
+        let _res = pppixel_studio::ui::draw_studio_ui(
+            ctx,
+            &mut session,
+            &viewport,
+            egui::TextureId::Managed(0),
+            [960, 540],
+        );
+    });
 
     let _ = std::fs::remove_dir_all(&root);
 }

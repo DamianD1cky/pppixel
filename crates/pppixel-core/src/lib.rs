@@ -57,6 +57,6 @@ pub use tilemap::{
     CHUNK_SIZE,
 };
 pub use water::{
-    default_gerstner_waves, eval_water_height, eval_water_normal, GerstnerWave, WaterRipple,
-    WaterZone25D, MAX_ACTIVE_RIPPLES, MAX_GERSTNER_WAVES,
+    default_gerstner_waves, eval_water_height, eval_water_normal, GerstnerWave, OceanSurfaceConfig,
+    WaterRipple, WaterZone25D, MAX_ACTIVE_RIPPLES, MAX_GERSTNER_WAVES,
 };

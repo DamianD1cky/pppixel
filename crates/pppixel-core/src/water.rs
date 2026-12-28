@@ -7,6 +7,71 @@ pub const MAX_GERSTNER_WAVES: usize = 4;
 pub const MAX_ACTIVE_RIPPLES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OceanSurfaceConfig {
+    /// World-space texel size (meters) for voxel-matched pixel-art ocean sampling (`0.0` = continuous).
+    pub pixel_grid_size: f32,
+    /// 4x4 Bayer ordered dithering strength (`0.0` = flat bands, `1.0` = default pixel-art dither).
+    pub dither_strength: f32,
+    /// Final ocean palette quantization step count (`0.0` = continuous, default `28.0`).
+    pub palette_steps: f32,
+    /// Shallow-to-deep bathymetry band count (`0.0` = continuous, default `18.0`).
+    pub bathy_steps: f32,
+    /// Distance in world meters between rolling open-ocean breaker fronts (default `6.1`).
+    pub wave_period: f32,
+    /// Duration in seconds of one rolling wave cycle for seamless looping (default `4.5`).
+    pub wave_cycle_sec: f32,
+    /// Shore-crashing surf tongue, recoil lace foam & splash spray multiplier (`0.0` = calm, default `1.0`).
+    pub shore_crash_strength: f32,
+    /// Max vertical wave splash climb height (meters) on stone seawalls, pilings & hulls (default `0.36`).
+    pub wall_splash_height: f32,
+}
+
+impl Default for OceanSurfaceConfig {
+    fn default() -> Self {
+        Self {
+            pixel_grid_size: 0.048,
+            dither_strength: 1.0,
+            palette_steps: 28.0,
+            bathy_steps: 18.0,
+            wave_period: 6.1,
+            wave_cycle_sec: 4.5,
+            shore_crash_strength: 1.0,
+            wall_splash_height: 0.36,
+        }
+    }
+}
+
+impl OceanSurfaceConfig {
+    /// Returns finite, GPU-safe clamped values preventing division-by-zero in WGSL.
+    pub fn sanitized(&self) -> Self {
+        let sanitize = |val: f32, fallback: f32, lo: f32, hi: f32| {
+            if val.is_finite() {
+                val.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let def = Self::default();
+        Self {
+            pixel_grid_size: sanitize(self.pixel_grid_size, def.pixel_grid_size, 0.0, 0.5),
+            dither_strength: sanitize(self.dither_strength, def.dither_strength, 0.0, 1.5),
+            palette_steps: sanitize(self.palette_steps, def.palette_steps, 0.0, 128.0),
+            bathy_steps: sanitize(self.bathy_steps, def.bathy_steps, 0.0, 64.0),
+            wave_period: sanitize(self.wave_period, def.wave_period, 1.0, 40.0),
+            wave_cycle_sec: sanitize(self.wave_cycle_sec, def.wave_cycle_sec, 0.5, 30.0),
+            shore_crash_strength: sanitize(
+                self.shore_crash_strength,
+                def.shore_crash_strength,
+                0.0,
+                2.5,
+            ),
+            wall_splash_height: sanitize(self.wall_splash_height, def.wall_splash_height, 0.0, 1.2),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GerstnerWave {
     pub dir_xy: [f32; 2],
     pub amplitude: f32,
@@ -62,6 +127,8 @@ pub struct WaterZone25D {
     pub reflection_vertical_scale: f32,
     pub foam_shore_width: f32,
     pub waves: Vec<GerstnerWave>,
+    #[serde(default)]
+    pub ocean: OceanSurfaceConfig,
 }
 
 impl Default for WaterZone25D {
@@ -77,6 +144,7 @@ impl Default for WaterZone25D {
             reflection_vertical_scale: 0.65,
             foam_shore_width: 0.22,
             waves: default_gerstner_waves(),
+            ocean: OceanSurfaceConfig::default(),
         }
     }
 }

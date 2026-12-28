@@ -1,5 +1,6 @@
 use pppixel_core::{
-    BodyKind, Collider2D, EntityPlacement, Facing8, TimeOfDay, ViewportTransform, WorldPos25D,
+    BodyKind, Collider2D, EntityPlacement, Facing8, OceanSurfaceConfig, TimeOfDay,
+    ViewportTransform, WaterZone25D, WorldPos25D,
 };
 use pppixel_gfx::DebugViewMode;
 
@@ -156,10 +157,11 @@ pub fn draw_studio_ui(
         });
 
     egui::SidePanel::right("studio_inspector")
-        .default_width(250.0)
+        .default_width(280.0)
         .show(ctx, |ui| {
             ui.strong("Scene & Entity Inspector");
             ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
             let cur_tod = session.engine.scene.style_dna.time_of_day;
             let mut next_tod = cur_tod;
             ui.horizontal(|ui| {
@@ -378,6 +380,10 @@ pub fn draw_studio_ui(
             } else {
                 ui.label("Click an entity in the 2.5D viewport or hierarchy.");
             }
+
+            ui.separator();
+            draw_water_ocean_inspector(ui, session);
+            });
         });
 
     egui::TopBottomPanel::bottom("studio_logs")
@@ -496,4 +502,172 @@ pub fn draw_studio_ui(
     });
 
     result
+}
+
+fn draw_water_ocean_inspector(ui: &mut egui::Ui, session: &mut StudioSession) {
+    ui.horizontal(|ui| {
+        ui.strong("WaterZone & Ocean");
+        if ui.button("+ Add").clicked() {
+            let zid = session.next_water_zone_id();
+            let zone = WaterZone25D {
+                name: format!("water_zone_{zid}"),
+                ..Default::default()
+            };
+            session.apply_command(SceneCommand::AddWaterZone { zone_id: zid, zone });
+            session.selected_water_zone_id = Some(zid);
+        }
+    });
+
+    let zone_items: Vec<(u32, String)> = session
+        .engine
+        .scene
+        .water_zones
+        .iter()
+        .map(|(&id, z)| (id, z.name.clone()))
+        .collect();
+    if zone_items.is_empty() {
+        ui.label("No WaterZone in scene. Click '+ Add' to create one.");
+        return;
+    }
+
+    let active_zid = session
+        .selected_water_zone_id
+        .filter(|id| session.engine.scene.water_zones.contains_key(id))
+        .unwrap_or(zone_items[0].0);
+    session.selected_water_zone_id = Some(active_zid);
+
+    let selected_label = zone_items
+        .iter()
+        .find(|(id, _)| *id == active_zid)
+        .map(|(id, name)| format!("#{id} {name}"))
+        .unwrap_or_else(|| format!("#{active_zid}"));
+
+    ui.horizontal(|ui| {
+        ui.label("Zone:");
+        egui::ComboBox::from_id_salt("water_zone_selector")
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for (id, name) in &zone_items {
+                    if ui
+                        .selectable_label(active_zid == *id, format!("#{id} {name}"))
+                        .clicked()
+                    {
+                        session.selected_water_zone_id = Some(*id);
+                        session.ocean_drag_origin = None;
+                    }
+                }
+            });
+    });
+
+    let Some(zone) = session.engine.scene.water_zones.get(&active_zid).cloned() else {
+        return;
+    };
+    let cur_ocean = zone.ocean.sanitized();
+    let mut next_ocean = cur_ocean.clone();
+    let mut any_changed = false;
+    let mut any_drag_started = false;
+    let mut any_drag_stopped = false;
+    let mut any_dragged = false;
+
+    let mut add_slider = |ui: &mut egui::Ui,
+                          label: &str,
+                          val: &mut f32,
+                          range: std::ops::RangeInclusive<f32>,
+                          step: f64,
+                          suffix: &str| {
+        let mut slider = egui::Slider::new(val, range).step_by(step);
+        if !suffix.is_empty() {
+            slider = slider.suffix(suffix);
+        }
+        let resp = ui.add(slider.text(label));
+        any_changed |= resp.changed();
+        any_drag_started |= resp.drag_started();
+        any_drag_stopped |= resp.drag_stopped() || resp.lost_focus();
+        any_dragged |= resp.dragged();
+    };
+
+    ui.add_space(4.0);
+    add_slider(ui, "Pixel Grid", &mut next_ocean.pixel_grid_size, 0.0..=0.25, 0.002, "m");
+    add_slider(ui, "Bayer Dither", &mut next_ocean.dither_strength, 0.0..=1.5, 0.05, "");
+    add_slider(ui, "Palette Steps", &mut next_ocean.palette_steps, 0.0..=64.0, 1.0, "");
+    add_slider(ui, "Bathy Steps", &mut next_ocean.bathy_steps, 0.0..=36.0, 1.0, "");
+    add_slider(ui, "Wave Period", &mut next_ocean.wave_period, 1.5..=20.0, 0.1, "m");
+    add_slider(ui, "Wave Cycle", &mut next_ocean.wave_cycle_sec, 1.0..=12.0, 0.1, "s");
+    add_slider(ui, "Shore Crash", &mut next_ocean.shore_crash_strength, 0.0..=2.5, 0.05, "");
+    add_slider(ui, "Wall Splash", &mut next_ocean.wall_splash_height, 0.0..=1.0, 0.02, "m");
+
+    if any_drag_started && session.ocean_drag_origin.is_none() {
+        session.ocean_drag_origin = Some((active_zid, cur_ocean.clone()));
+    }
+    if any_changed {
+        if session.ocean_drag_origin.is_none() {
+            session.ocean_drag_origin = Some((active_zid, cur_ocean.clone()));
+        }
+        session.preview_water_ocean(active_zid, next_ocean.clone());
+    }
+    if any_drag_stopped || (any_changed && !any_dragged) {
+        if let Some((orig_zid, start_ocean)) = session.ocean_drag_origin.take() {
+            let final_ocean = next_ocean.sanitized();
+            if orig_zid == active_zid && start_ocean != final_ocean {
+                session.apply_command(SceneCommand::SetWaterOcean {
+                    zone_id: active_zid,
+                    before: start_ocean,
+                    after: final_ocean,
+                });
+            }
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let presets: [(&str, OceanSurfaceConfig); 3] = [
+            ("Pixel Voxel", OceanSurfaceConfig::default()),
+            (
+                "Calm Glass",
+                OceanSurfaceConfig {
+                    pixel_grid_size: 0.0,
+                    dither_strength: 0.0,
+                    palette_steps: 0.0,
+                    bathy_steps: 0.0,
+                    wave_period: 8.5,
+                    wave_cycle_sec: 6.5,
+                    shore_crash_strength: 0.35,
+                    wall_splash_height: 0.08,
+                },
+            ),
+            (
+                "Storm Surf",
+                OceanSurfaceConfig {
+                    pixel_grid_size: 0.056,
+                    dither_strength: 1.15,
+                    palette_steps: 24.0,
+                    bathy_steps: 14.0,
+                    wave_period: 4.8,
+                    wave_cycle_sec: 3.2,
+                    shore_crash_strength: 1.75,
+                    wall_splash_height: 0.62,
+                },
+            ),
+        ];
+        for (label, preset) in presets {
+            if ui.small_button(label).clicked() {
+                session.ocean_drag_origin = None;
+                let target = preset.sanitized();
+                if cur_ocean != target {
+                    session.apply_command(SceneCommand::SetWaterOcean {
+                        zone_id: active_zid,
+                        before: cur_ocean.clone(),
+                        after: target,
+                    });
+                }
+            }
+        }
+        if ui.small_button("Delete Zone").clicked() {
+            session.ocean_drag_origin = None;
+            session.apply_command(SceneCommand::RemoveWaterZone {
+                zone_id: active_zid,
+                removed: zone,
+            });
+        }
+    });
 }

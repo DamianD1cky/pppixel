@@ -4,8 +4,8 @@ use glam::{Mat4, Vec2, Vec3};
 use image::RgbaImage;
 use pppixel_core::{
     sha256_hex, AssetRegistry, Camera25DConfig, CameraProjection, GerstnerWave, LightingGrade,
-    MultiLayerTileMap, PointLight25D, SimWorld, StyleDnaV5, TimeOfDay, ViewportTransform,
-    WaterZone25D, WindFieldConfig, WorldPos25D, MAX_SWATCH_SLOTS,
+    MultiLayerTileMap, OceanSurfaceConfig, PointLight25D, SimWorld, StyleDnaV5, TimeOfDay,
+    ViewportTransform, WaterZone25D, WindFieldConfig, WorldPos25D, MAX_SWATCH_SLOTS,
 };
 use pppixel_gfx::{
     build_sakura_petals_mesh, pack_entity_id, CpuMesh3D, DebugViewMode, FrameTelemetry, MatLayer,
@@ -329,10 +329,11 @@ pub struct VoxPlacementSpec {
     pub pos: [f32; 3],
     pub yaw_deg: f32,
     pub scale: f32,
+    pub bob_strength: f32,
 }
 
 impl VoxPlacementSpec {
-    /// Parses `<path>` or `<path>@x,y,z[,yaw_deg[,scale]]`.
+    /// Parses `<path>` or `<path>@x,y,z[,yaw_deg[,scale[,bob|bob=F32]]]`.
     pub fn parse(raw: &str) -> Result<Self, CliFailure> {
         let (path_str, xform_str) = match raw.rsplit_once('@') {
             Some((p, x)) => (p, Some(x)),
@@ -344,12 +345,15 @@ impl VoxPlacementSpec {
         let mut pos = [0.0f32, 0.9, 0.0];
         let mut yaw_deg = 0.0f32;
         let mut scale = 1.0f32;
+        let mut bob_strength = 0.0f32;
         if let Some(xs) = xform_str {
             let parts: Vec<&str> = xs.split(',').map(str::trim).collect();
-            if parts.len() < 3 || parts.len() > 5 {
+            if parts.len() < 3 || parts.len() > 6 {
                 return Err(CliFailure::usage(
                     "render vox-preview",
-                    format!("invalid --vox transform '{xs}' (expected x,y,z[,yaw_deg[,scale]])"),
+                    format!(
+                        "invalid --vox transform '{xs}' (expected x,y,z[,yaw_deg[,scale[,bob]]])"
+                    ),
                 ));
             }
             let parse_f = |s: &str, label: &str| -> Result<f32, CliFailure> {
@@ -366,12 +370,26 @@ impl VoxPlacementSpec {
             if parts.len() >= 5 {
                 scale = parse_f(parts[4], "scale")?;
             }
+            if parts.len() >= 6 {
+                let tag = parts[5];
+                if tag.eq_ignore_ascii_case("bob") {
+                    bob_strength = 1.0;
+                } else if let Some(val) = tag
+                    .strip_prefix("bob=")
+                    .or_else(|| tag.strip_prefix("BOB="))
+                {
+                    bob_strength = parse_f(val, "bob_strength")?.max(0.0);
+                } else {
+                    bob_strength = parse_f(tag, "bob_strength")?.max(0.0);
+                }
+            }
         }
         Ok(Self {
             path: PathBuf::from(path_str),
             pos,
             yaw_deg,
             scale,
+            bob_strength,
         })
     }
 }
@@ -398,6 +416,11 @@ pub struct VoxPreviewOptions {
     pub shimmer_strength: f32,
     pub sakura_petals: u32,
     pub time_sec: f32,
+    pub auto_bob: bool,
+    pub frames: u32,
+    pub fps: f32,
+    pub out_frames_dir: Option<PathBuf>,
+    pub ocean_surface: OceanSurfaceConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -450,6 +473,7 @@ pub fn load_exploded_manifest_placements(
             ],
             yaw_deg: 0.0,
             scale: 1.0,
+            bob_strength: 0.0,
         });
     }
     Ok((out, manifest.voxel_size))
@@ -836,7 +860,10 @@ fn build_vox_preview_style(time_of_day: TimeOfDay) -> StyleDnaV5 {
     }
 }
 
-fn build_vox_preview_water(time_of_day: TimeOfDay) -> WaterZone25D {
+fn build_vox_preview_water(
+    time_of_day: TimeOfDay,
+    ocean: &OceanSurfaceConfig,
+) -> WaterZone25D {
     let (deep, shallow, refl) = match time_of_day {
         TimeOfDay::Day => ([0.05, 0.22, 0.34], [0.16, 0.52, 0.58], 0.68),
         TimeOfDay::Dusk => ([0.06, 0.16, 0.28], [0.18, 0.36, 0.44], 0.78),
@@ -852,6 +879,7 @@ fn build_vox_preview_water(time_of_day: TimeOfDay) -> WaterZone25D {
         reflection_intensity: refl,
         reflection_vertical_scale: 0.85,
         foam_shore_width: 0.24,
+        ocean: ocean.sanitized(),
         waves: vec![
             GerstnerWave {
                 dir_xy: [0.25, 0.96],
@@ -882,17 +910,8 @@ fn build_vox_preview_lights(time_of_day: TimeOfDay) -> Vec<PointLight25D> {
             name: "quay_lantern_post".to_string(),
             pos: WorldPos25D::new(3.9, 2.15, 2.4),
             color_rgb: [1.0, 0.74, 0.32],
-            intensity: 1.25 * mult,
-            radius: 8.8,
-            flicker_amp: 0.0,
-            flicker_hz: 0.0,
-        },
-        PointLight25D {
-            name: "jetty_lantern".to_string(),
-            pos: WorldPos25D::new(1.5, 4.4, 2.1),
-            color_rgb: [1.0, 0.72, 0.30],
-            intensity: 1.05 * mult,
-            radius: 7.6,
+            intensity: 1.15 * mult,
+            radius: 8.2,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
@@ -927,30 +946,70 @@ fn build_vox_preview_lights(time_of_day: TimeOfDay) -> Vec<PointLight25D> {
             name: "lighthouse_mole_spill".to_string(),
             pos: WorldPos25D::new(12.4, 7.2, 2.0),
             color_rgb: [1.0, 0.82, 0.38],
-            intensity: 1.35 * mult,
-            radius: 10.5,
-            flicker_amp: 0.0,
-            flicker_hz: 0.0,
-        },
-        PointLight25D {
-            name: "frigate_bow_lantern".to_string(),
-            pos: WorldPos25D::new(1.6, 7.2, 1.8),
-            color_rgb: [1.0, 0.76, 0.34],
-            intensity: 1.15 * mult,
-            radius: 8.2,
+            intensity: 1.25 * mult,
+            radius: 9.6,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
         PointLight25D {
             name: "frigate_hull_lantern".to_string(),
-            pos: WorldPos25D::new(-2.4, 9.8, 1.8),
+            pos: WorldPos25D::new(-1.4, 8.2, 1.8),
             color_rgb: [1.0, 0.72, 0.30],
-            intensity: 1.25 * mult,
-            radius: 9.0,
+            intensity: 1.15 * mult,
+            radius: 8.6,
             flicker_amp: 0.0,
             flicker_hz: 0.0,
         },
     ]
+}
+
+fn eval_ocean_bob_transform(
+    base_pos: Vec3,
+    yaw_deg: f32,
+    scale: f32,
+    world_size: [f32; 3],
+    bob_strength: f32,
+    time_sec: f32,
+) -> Mat4 {
+    if bob_strength <= 0.0001 {
+        return Mat4::from_translation(base_pos)
+            * Mat4::from_rotation_y(yaw_deg.to_radians())
+            * Mat4::from_scale(Vec3::splat(scale));
+    }
+    let omega = std::f32::consts::TAU / 4.5;
+    let wave_curve = base_pos.x * 0.17
+        + 0.95 * (base_pos.x * 0.38 + time_sec * omega * 0.78).sin()
+        + 0.38 * (base_pos.x * 0.82 - time_sec * omega).cos();
+    let phase_primary =
+        ((base_pos.z - wave_curve + 1.2) / 6.1) * std::f32::consts::TAU + time_sec * omega;
+    let phase_cross =
+        (base_pos.x * 0.44 - base_pos.z * 0.33) * 1.25 + time_sec * omega * 2.0;
+
+    let footprint = world_size[0].hypot(world_size[2]).max(1.2);
+    let size_damping = (4.2 / footprint).clamp(0.42, 1.35);
+    let strength = bob_strength * size_damping;
+
+    let heave = (0.095 * phase_primary.sin() + 0.035 * phase_cross.sin()) * strength;
+    let roll = (0.072 * (phase_primary + 0.55).sin() + 0.028 * phase_cross.cos()) * strength;
+    let pitch = (0.042 * phase_primary.cos() + 0.018 * (phase_cross + 0.8).sin()) * strength;
+    let yaw_sway =
+        (0.024 * (phase_primary + 1.2).sin() + 0.012 * phase_cross.cos()) * strength;
+
+    let (rot_x, rot_z) = if world_size[0] >= world_size[2] {
+        (roll, pitch)
+    } else {
+        (pitch, roll)
+    };
+    let pivot_y = (-base_pos.y).clamp(0.08, (world_size[1] * 0.25).max(0.12));
+    let pivot = Vec3::new(0.0, pivot_y, 0.0);
+    let bob_pos = Vec3::new(base_pos.x, base_pos.y + heave, base_pos.z);
+
+    Mat4::from_translation(bob_pos + pivot)
+        * Mat4::from_rotation_y(yaw_deg.to_radians() + yaw_sway)
+        * Mat4::from_rotation_z(rot_z)
+        * Mat4::from_rotation_x(rot_x)
+        * Mat4::from_translation(-pivot)
+        * Mat4::from_scale(Vec3::splat(scale))
 }
 
 pub fn render_vox_preview_to_png(
@@ -1021,6 +1080,7 @@ pub fn render_vox_preview_to_png(
     }
 
     let mut reports = Vec::with_capacity(opts.placements.len());
+    let mut animated_slots: Vec<(usize, Vec3, f32, f32, [f32; 3], f32)> = Vec::new();
     for (idx, spec) in opts.placements.iter().enumerate() {
         let model = VoxModel::from_path(&spec.path)
             .map_err(|e| CliFailure::from_engine("render vox-preview", &e))?;
@@ -1045,17 +1105,45 @@ pub fn render_vox_preview_to_png(
             triangles: mesh.indices.len() / 3,
             world_size,
         });
-        let xform = Mat4::from_translation(Vec3::from_array(spec.pos))
-            * Mat4::from_rotation_y(spec.yaw_deg.to_radians())
-            * Mat4::from_scale(Vec3::splat(spec.scale));
+        let effective_bob = if spec.bob_strength > 0.0 {
+            spec.bob_strength
+        } else if opts.auto_bob
+            && opts.harbor_backdrop
+            && !opts.studio_backdrop
+            && spec.pos[1] < 0.25
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let base_pos = Vec3::from_array(spec.pos);
+        let xform = eval_ocean_bob_transform(
+            base_pos,
+            spec.yaw_deg,
+            spec.scale,
+            world_size,
+            effective_bob,
+            opts.time_sec,
+        );
+        let mesh_slot = renderer.pass_hd2d.extra_meshes.len();
         renderer.pass_hd2d.extra_meshes.push(PlacedMesh3D {
             mesh,
             transform: xform,
             entity_id: eid,
         });
+        if effective_bob > 0.0 {
+            animated_slots.push((
+                mesh_slot,
+                base_pos,
+                spec.yaw_deg,
+                spec.scale,
+                world_size,
+                effective_bob,
+            ));
+        }
     }
 
-    if opts.sakura_petals > 0 {
+    let petal_slot = if opts.sakura_petals > 0 {
         let petal_center = Vec3::new(opts.target[0], opts.target[1], opts.target[2]);
         let petal_spread = Vec3::new(3.8, 3.2, 2.2);
         let petal_mesh = build_sakura_petals_mesh(
@@ -1065,12 +1153,16 @@ pub fn render_vox_preview_to_png(
             petal_spread,
             pack_entity_id(LAYER_TAG_BODY, 5000),
         );
+        let slot = renderer.pass_hd2d.extra_meshes.len();
         renderer.pass_hd2d.extra_meshes.push(PlacedMesh3D {
             mesh: petal_mesh,
             transform: Mat4::IDENTITY,
             entity_id: pack_entity_id(LAYER_TAG_BODY, 5000),
         });
-    }
+        Some(slot)
+    } else {
+        None
+    };
 
     let mut style = build_vox_preview_style(opts.time_of_day);
     style.global_posterize_steps = opts.posterize_steps;
@@ -1101,7 +1193,7 @@ pub fn render_vox_preview_to_png(
         Vec::new()
     };
     let water_zones = if opts.harbor_backdrop && !opts.studio_backdrop {
-        vec![build_vox_preview_water(opts.time_of_day)]
+        vec![build_vox_preview_water(opts.time_of_day, &opts.ocean_surface)]
     } else {
         Vec::new()
     };
@@ -1109,36 +1201,28 @@ pub fn render_vox_preview_to_png(
     let sim = SimWorld::new(42);
     let registry = AssetRegistry::new();
     let wind = WindFieldConfig::default();
-    let render_in = RenderFrameInput {
-        viewport: &vp,
-        tilemap: &tilemap,
-        tileset: None,
-        sim: &sim,
-        registry: &registry,
-        style: &style,
-        lights: &lights,
-        water_zones: &water_zones,
-        emitters: &[],
-        bursts: &[],
-        wind: &wind,
-        ui_roots: &[],
-        debug_mode: DebugViewMode::Final,
-        dt_sec: 1.0 / 60.0,
-        time_sec: opts.time_sec,
+    let total_frames = opts.frames.max(1);
+    let fps = opts.fps.max(1.0);
+    let frames_dir = if total_frames > 1 {
+        let dir = opts.out_frames_dir.clone().unwrap_or_else(|| {
+            out_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("frames")
+        });
+        std::fs::create_dir_all(&dir).map_err(|source| {
+            CliFailure::from_engine(
+                "render vox-preview",
+                &pppixel_core::EngineError::Io {
+                    path: dir.clone(),
+                    source,
+                },
+            )
+        })?;
+        Some(dir)
+    } else {
+        None
     };
-
-    let (w, h, rgba) = renderer
-        .capture_composite(&gpu.device, &gpu.queue, opts.viewport_size, &render_in)
-        .map_err(|e| CliFailure::from_engine("render vox-preview", &e))?;
-
-    let non_zero_pixels = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0)
-        .count();
-    let pixel_sha256 = sha256_hex(&rgba);
-
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|source| {
@@ -1152,18 +1236,93 @@ pub fn render_vox_preview_to_png(
             })?;
         }
     }
-    let img = RgbaImage::from_raw(w, h, rgba).ok_or_else(|| {
-        CliFailure::gpu(
-            "render vox-preview",
-            format!("captured buffer dimensions mismatch for {w}x{h}"),
-        )
-    })?;
-    img.save(out_path).map_err(|err| {
-        CliFailure::gpu(
-            "render vox-preview",
-            format!("failed to save PNG '{}': {err}", out_path.display()),
-        )
-    })?;
+
+    let mut first_w = opts.viewport_size[0];
+    let mut first_h = opts.viewport_size[1];
+    let mut first_sha256 = String::new();
+    let mut first_non_zero = 0usize;
+    for frame_idx in 0..total_frames {
+        let frame_time = opts.time_sec + frame_idx as f32 / fps;
+        if frame_idx > 0 {
+            for &(slot, base_pos, yaw_deg, scale, world_size, bob_strength) in &animated_slots {
+                renderer.pass_hd2d.extra_meshes[slot].transform = eval_ocean_bob_transform(
+                    base_pos,
+                    yaw_deg,
+                    scale,
+                    world_size,
+                    bob_strength,
+                    frame_time,
+                );
+            }
+            if let Some(slot) = petal_slot {
+                let petal_center = Vec3::new(opts.target[0], opts.target[1], opts.target[2]);
+                let petal_spread = Vec3::new(3.8, 3.2, 2.2);
+                renderer.pass_hd2d.extra_meshes[slot].mesh = build_sakura_petals_mesh(
+                    frame_time,
+                    opts.sakura_petals,
+                    petal_center,
+                    petal_spread,
+                    pack_entity_id(LAYER_TAG_BODY, 5000),
+                );
+            }
+        }
+        let render_in = RenderFrameInput {
+            viewport: &vp,
+            tilemap: &tilemap,
+            tileset: None,
+            sim: &sim,
+            registry: &registry,
+            style: &style,
+            lights: &lights,
+            water_zones: &water_zones,
+            emitters: &[],
+            bursts: &[],
+            wind: &wind,
+            ui_roots: &[],
+            debug_mode: DebugViewMode::Final,
+            dt_sec: 1.0 / fps,
+            time_sec: frame_time,
+        };
+        let (w, h, rgba) = renderer
+            .capture_composite(&gpu.device, &gpu.queue, opts.viewport_size, &render_in)
+            .map_err(|e| CliFailure::from_engine("render vox-preview", &e))?;
+        if frame_idx == 0 {
+            first_w = w;
+            first_h = h;
+            first_non_zero = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0)
+                .count();
+            first_sha256 = sha256_hex(&rgba);
+        }
+        let img = RgbaImage::from_raw(w, h, rgba).ok_or_else(|| {
+            CliFailure::gpu(
+                "render vox-preview",
+                format!("captured buffer dimensions mismatch for {w}x{h}"),
+            )
+        })?;
+        if frame_idx == 0 {
+            img.save(out_path).map_err(|err| {
+                CliFailure::gpu(
+                    "render vox-preview",
+                    format!("failed to save PNG '{}': {err}", out_path.display()),
+                )
+            })?;
+        }
+        if let Some(dir) = &frames_dir {
+            let frame_path = dir.join(format!("frame_{frame_idx:04}.png"));
+            img.save(&frame_path).map_err(|err| {
+                CliFailure::gpu(
+                    "render vox-preview",
+                    format!("failed to save PNG '{}': {err}", frame_path.display()),
+                )
+            })?;
+        }
+    }
+    let (w, h, pixel_sha256, non_zero_pixels) =
+        (first_w, first_h, first_sha256, first_non_zero);
 
     Ok(VoxPreviewSummary {
         out_path: out_path.display().to_string(),

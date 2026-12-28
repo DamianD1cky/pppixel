@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use glam::Vec2;
 use pppixel_cli::bake_cmd::bake_project_sources;
 use pppixel_core::{
-    pick_entity_at_stage_px, Collider2D, EngineResult, EntityPlacement, SceneDocument,
-    SpatialHashGrid2D, TimeOfDay, ViewportTransform, WorldPos25D,
+    pick_entity_at_stage_px, Collider2D, EngineResult, EntityPlacement, OceanSurfaceConfig,
+    SceneDocument, SpatialHashGrid2D, TimeOfDay, ViewportTransform, WaterZone25D, WorldPos25D,
 };
 use pppixel_runtime::{ProjectSource, ProjectStore, RuntimeEngine};
 
@@ -98,6 +98,19 @@ pub enum SceneCommand {
         before: Collider2D,
         after: Collider2D,
     },
+    AddWaterZone {
+        zone_id: u32,
+        zone: WaterZone25D,
+    },
+    RemoveWaterZone {
+        zone_id: u32,
+        removed: WaterZone25D,
+    },
+    SetWaterOcean {
+        zone_id: u32,
+        before: OceanSurfaceConfig,
+        after: OceanSurfaceConfig,
+    },
 }
 
 impl SceneCommand {
@@ -142,7 +155,29 @@ impl SceneCommand {
                 }
                 false
             }
+            Self::AddWaterZone { zone_id, zone } => {
+                doc.water_zones.insert(*zone_id, zone.clone());
+                true
+            }
+            Self::RemoveWaterZone { zone_id, .. } => doc.water_zones.remove(zone_id).is_some(),
+            Self::SetWaterOcean { zone_id, after, .. } => {
+                if let Some(zone) = doc.water_zones.get_mut(zone_id) {
+                    zone.ocean = after.sanitized();
+                    return true;
+                }
+                false
+            }
         }
+    }
+
+    fn requires_sim_reset(&self) -> bool {
+        !matches!(
+            self,
+            Self::SetTimeOfDay { .. }
+                | Self::AddWaterZone { .. }
+                | Self::RemoveWaterZone { .. }
+                | Self::SetWaterOcean { .. }
+        )
     }
 
     pub fn inverse(&self) -> Self {
@@ -189,6 +224,23 @@ impl SceneCommand {
                 before: *after,
                 after: *before,
             },
+            Self::AddWaterZone { zone_id, zone } => Self::RemoveWaterZone {
+                zone_id: *zone_id,
+                removed: zone.clone(),
+            },
+            Self::RemoveWaterZone { zone_id, removed } => Self::AddWaterZone {
+                zone_id: *zone_id,
+                zone: removed.clone(),
+            },
+            Self::SetWaterOcean {
+                zone_id,
+                before,
+                after,
+            } => Self::SetWaterOcean {
+                zone_id: *zone_id,
+                before: after.clone(),
+                after: before.clone(),
+            },
         }
     }
 }
@@ -209,12 +261,14 @@ pub struct StudioSession {
     pub store: ProjectStore,
     pub engine: RuntimeEngine,
     pub selected_entity_id: Option<u32>,
+    pub selected_water_zone_id: Option<u32>,
     pub playing: bool,
     pub dirty: bool,
     pub external_conflict: bool,
     pub show_colliders: bool,
     pub drag_origin: Option<(u32, WorldPos25D)>,
     pub collider_drag_origin: Option<(u32, Collider2D)>,
+    pub ocean_drag_origin: Option<(u32, OceanSurfaceConfig)>,
     pub rename_buffer: Option<(u32, String)>,
     pub logs: LogRingBuffer,
     undo_stack: Vec<SceneCommand>,
@@ -229,6 +283,7 @@ impl StudioSession {
         let _ = store.scan_changes(None)?;
         let engine = RuntimeEngine::load_from_source(&ProjectSource::Directory(root.clone()), 42)?;
         let selected_entity_id = engine.scene.placements.keys().next().copied();
+        let selected_water_zone_id = engine.scene.water_zones.keys().next().copied();
         let mut logs = LogRingBuffer::default();
         logs.push(
             LogLevel::Info,
@@ -245,12 +300,14 @@ impl StudioSession {
             store,
             engine,
             selected_entity_id,
+            selected_water_zone_id,
             playing: false,
             dirty: false,
             external_conflict: false,
             show_colliders: false,
             drag_origin: None,
             collider_drag_origin: None,
+            ocean_drag_origin: None,
             rename_buffer: None,
             logs,
             undo_stack: Vec::new(),
@@ -261,7 +318,12 @@ impl StudioSession {
 
     pub fn apply_command(&mut self, cmd: SceneCommand) {
         if cmd.apply(&mut self.engine.scene) {
-            self.sync_sim_from_scene();
+            if cmd.requires_sim_reset() {
+                self.sync_sim_from_scene();
+            } else {
+                self.engine.sync_scene_caches();
+            }
+            self.ensure_valid_water_selection();
             if self.undo_stack.len() >= UNDO_STACK_LIMIT {
                 self.undo_stack.remove(0);
             }
@@ -277,7 +339,12 @@ impl StudioSession {
         };
         let inv = cmd.inverse();
         if inv.apply(&mut self.engine.scene) {
-            self.sync_sim_from_scene();
+            if inv.requires_sim_reset() {
+                self.sync_sim_from_scene();
+            } else {
+                self.engine.sync_scene_caches();
+            }
+            self.ensure_valid_water_selection();
             self.redo_stack.push(cmd);
             self.dirty = true;
             true
@@ -291,7 +358,12 @@ impl StudioSession {
             return false;
         };
         if cmd.apply(&mut self.engine.scene) {
-            self.sync_sim_from_scene();
+            if cmd.requires_sim_reset() {
+                self.sync_sim_from_scene();
+            } else {
+                self.engine.sync_scene_caches();
+            }
+            self.ensure_valid_water_selection();
             self.undo_stack.push(cmd);
             self.dirty = true;
             true
@@ -319,6 +391,36 @@ impl StudioSession {
             + 1
     }
 
+    pub fn next_water_zone_id(&self) -> u32 {
+        self.engine
+            .scene
+            .water_zones
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Updates a water zone's ocean config in-place for live viewport preview during slider drag
+    /// without pushing an undo snapshot or resetting simulation playback time.
+    pub fn preview_water_ocean(&mut self, zone_id: u32, ocean: OceanSurfaceConfig) {
+        if let Some(zone) = self.engine.scene.water_zones.get_mut(&zone_id) {
+            zone.ocean = ocean.sanitized();
+            self.engine.sync_scene_caches();
+        }
+    }
+
+    fn ensure_valid_water_selection(&mut self) {
+        if let Some(zid) = self.selected_water_zone_id {
+            if !self.engine.scene.water_zones.contains_key(&zid) {
+                self.selected_water_zone_id = self.engine.scene.water_zones.keys().next().copied();
+            }
+        } else {
+            self.selected_water_zone_id = self.engine.scene.water_zones.keys().next().copied();
+        }
+    }
+
     pub fn save_scene(&mut self) -> EngineResult<u64> {
         let expected = Some(self.engine.scene.metadata.revision);
         let scene_rel = self.engine.scene_rel_path.clone();
@@ -344,10 +446,12 @@ impl StudioSession {
         self.redo_stack.clear();
         self.drag_origin = None;
         self.collider_drag_origin = None;
+        self.ocean_drag_origin = None;
         self.rename_buffer = None;
         self.dirty = false;
         self.external_conflict = false;
         self.sync_sim_from_scene();
+        self.ensure_valid_water_selection();
         self.logs.push(
             LogLevel::Info,
             "scene",
@@ -490,9 +594,11 @@ impl StudioSession {
                         self.redo_stack.clear();
                         self.drag_origin = None;
                         self.collider_drag_origin = None;
+                        self.ocean_drag_origin = None;
                         self.rename_buffer = None;
                         self.external_conflict = false;
                         self.sync_sim_from_scene();
+                        self.ensure_valid_water_selection();
                         summary.scene_reloaded = true;
                         self.logs.push(
                             LogLevel::Info,

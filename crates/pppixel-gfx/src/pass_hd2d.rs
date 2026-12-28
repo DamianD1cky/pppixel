@@ -209,6 +209,8 @@ struct WaterZoneGpu {
     deep_color_z: [f32; 4],
     shallow_refl: [f32; 4],
     params: [f32; 4],
+    ocean_pixel: [f32; 4],
+    ocean_surf: [f32; 4],
     waves: [GerstnerWaveGpu; MAX_GERSTNER_WAVES],
 }
 
@@ -1607,6 +1609,7 @@ impl Hd2DPass {
                         steep_speed: [w.steepness, w.speed, 0.0, 0.0],
                     };
                 }
+                let ocean = z.ocean.sanitized();
                 gpu_zones.push(WaterZoneGpu {
                     bounds_xy: [z.min_xy[0], z.min_xy[1], z.max_xy[0], z.max_xy[1]],
                     deep_color_z: [
@@ -1626,6 +1629,18 @@ impl Hd2DPass {
                         z.foam_shore_width,
                         wc as f32,
                         0.0,
+                    ],
+                    ocean_pixel: [
+                        ocean.pixel_grid_size,
+                        ocean.dither_strength,
+                        ocean.palette_steps,
+                        ocean.bathy_steps,
+                    ],
+                    ocean_surf: [
+                        ocean.wave_period,
+                        ocean.wave_cycle_sec,
+                        ocean.shore_crash_strength,
+                        ocean.wall_splash_height,
                     ],
                     waves,
                 });

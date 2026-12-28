@@ -12,7 +12,8 @@ use pppixel_core::{
     FieldKernelKind, GroupTintOverride, MultiLayerTileMap, PickLayer, ProjectManifestV5,
     SceneDocument, SceneSwatchTable, SemanticGroup, SimEntity, SimSaveSnapshot, SimWorld,
     SpatialHashGrid2D, SubMesh25D, SurfaceEncoding, SwatchEntry, TileChunk, TileLayer,
-    TileRuntimeDelta, ViewportTransform, WaterRipple, WaterZone25D, WindFieldConfig, WorldPos25D,
+    OceanSurfaceConfig, TileRuntimeDelta, ViewportTransform, WaterRipple, WaterZone25D,
+    WindFieldConfig, WorldPos25D,
     CURRENT_SCHEMA_VERSION, MAX_ACTIVE_RIPPLES, MAX_SWATCH_SLOTS, OVERSCAN_PX,
 };
 
@@ -327,6 +328,50 @@ fn swatch_table_group_override_wind_water_and_path_traversal_guard() {
     let h = eval_water_height(&wz, &[], Vec2::new(3.0, 4.0), 1.2);
     let wn = eval_water_normal(&wz, &[], Vec2::new(3.0, 4.0), 1.2);
     assert!(h.is_finite() && wn.z > 0.5);
+
+    // Legacy WaterZone25D JSON without `ocean` deserializes to default OceanSurfaceConfig,
+    // and partial `ocean` overrides fill remaining fields safely.
+    let legacy_json = serde_json::json!({
+        "name": "legacy_harbor",
+        "min_xy": [0.0, 0.0],
+        "max_xy": [10.0, 10.0],
+        "water_z": 0.0,
+        "deep_color_rgb": [0.05, 0.15, 0.25],
+        "shallow_color_rgb": [0.15, 0.35, 0.45],
+        "reflection_intensity": 0.8,
+        "reflection_vertical_scale": 0.7,
+        "foam_shore_width": 0.24,
+        "waves": []
+    });
+    let parsed_legacy: WaterZone25D = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(parsed_legacy.ocean, OceanSurfaceConfig::default());
+
+    let partial_ocean: OceanSurfaceConfig =
+        serde_json::from_str(r#"{"pixel_grid_size": 0.064, "shore_crash_strength": 1.6}"#)
+            .unwrap();
+    assert!((partial_ocean.pixel_grid_size - 0.064).abs() < 1e-6);
+    assert!((partial_ocean.shore_crash_strength - 1.6).abs() < 1e-6);
+    assert!((partial_ocean.wave_cycle_sec - 4.5).abs() < 1e-6);
+
+    let dirty = OceanSurfaceConfig {
+        pixel_grid_size: f32::NAN,
+        dither_strength: -2.0,
+        palette_steps: 999.0,
+        bathy_steps: -5.0,
+        wave_period: 0.0,
+        wave_cycle_sec: 0.0,
+        shore_crash_strength: f32::INFINITY,
+        wall_splash_height: 8.0,
+    }
+    .sanitized();
+    assert!((dirty.pixel_grid_size - 0.048).abs() < 1e-6);
+    assert_eq!(dirty.dither_strength, 0.0);
+    assert_eq!(dirty.palette_steps, 128.0);
+    assert_eq!(dirty.bathy_steps, 0.0);
+    assert_eq!(dirty.wave_period, 1.0);
+    assert_eq!(dirty.wave_cycle_sec, 0.5);
+    assert!((dirty.shore_crash_strength - 1.0).abs() < 1e-6);
+    assert_eq!(dirty.wall_splash_height, 1.2);
 
     let err = safe_resolve_in_project(Path::new("."), Path::new("../etc/passwd")).unwrap_err();
     assert_eq!(err.error_code(), "E_PATH_TRAVERSAL");

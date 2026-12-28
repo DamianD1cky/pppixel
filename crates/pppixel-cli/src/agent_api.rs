@@ -59,7 +59,7 @@ pub fn dispatch_cli(args: &[String], warm_gpu: Option<&HeadlessGpu>) -> Result<A
                     "scene add-entity <dir> --name <n> --asset <k> --x <f> --y <f> [--z <f>] [--player] [--expected-revision N]",
                     "scene set-time <dir> --mode day|dusk|night [--expected-revision N]",
                     "render capture <dir> [--layer stage|ui|composite] [--viewport WxH] [--debug mode[,mode...]] [--step N] [--seed N] [--yaw DEG] [--pitch DEG] [--fov DEG] [--cam-dist F32] --out <png>",
-                    "render vox-preview [--vox <path>[@x,y,z,yaw,scale]...] [--explode-manifest <manifest.json> --explode F32] [--time day|dusk|night] [--stage WxH] [--viewport WxH] [--yaw DEG] [--pitch DEG] [--fov DEG] [--cam-dist F32] [--target x,y,z] [--voxel-size F32] [--outline F32] [--posterize U8] [--shimmer F32] [--petals U32] [--time-sec F32] [--studio] [--no-ss2x] [--present seam|nearest] [--no-harbor] --out <png>",
+                    "render vox-preview [--vox <path>[@x,y,z,yaw,scale[,bob]]...] [--explode-manifest <manifest.json> --explode F32] [--time day|dusk|night] [--stage WxH] [--viewport WxH] [--yaw DEG] [--pitch DEG] [--fov DEG] [--cam-dist F32] [--target x,y,z] [--voxel-size F32] [--outline F32] [--posterize U8] [--shimmer F32] [--petals U32] [--time-sec F32] [--auto-bob] [--frames N] [--fps F32] [--out-frames <dir>] [--water-grid F32] [--water-dither F32] [--water-palette F32] [--water-bathy F32] [--water-period F32] [--water-cycle F32] [--shore-crash F32] [--wall-splash F32] [--studio] [--no-ss2x] [--present seam|nearest] [--no-harbor] --out <png>",
                     "render vox-turntable --vox <path> [--views 4|6] [--time day|dusk|night] [--tile WxH] [--stage WxH] [--pitch DEG] [--fov DEG] [--cam-dist F32] [--voxel-size F32] [--outline F32] [--posterize U8] [--no-ss2x] [--present seam|nearest] --out <png>",
                     "sim verify <dir> [--frames N] [--strict-stateless] [--seed N]",
                     "build desktop <dir> --out <dir> [--player-bin <path>] [--allow-missing-player]",
@@ -543,6 +543,32 @@ fn cmd_render_vox_preview(
         .unwrap_or(0)
         .min(12) as u8;
 
+    let mut ocean_surface = pppixel_core::OceanSurfaceConfig::default();
+    if let Some(val) = parse_optional_f32(args, "--water-grid", "render vox-preview")? {
+        ocean_surface.pixel_grid_size = val;
+    }
+    if let Some(val) = parse_optional_f32(args, "--water-dither", "render vox-preview")? {
+        ocean_surface.dither_strength = val;
+    }
+    if let Some(val) = parse_optional_f32(args, "--water-palette", "render vox-preview")? {
+        ocean_surface.palette_steps = val;
+    }
+    if let Some(val) = parse_optional_f32(args, "--water-bathy", "render vox-preview")? {
+        ocean_surface.bathy_steps = val;
+    }
+    if let Some(val) = parse_optional_f32(args, "--water-period", "render vox-preview")? {
+        ocean_surface.wave_period = val;
+    }
+    if let Some(val) = parse_optional_f32(args, "--water-cycle", "render vox-preview")? {
+        ocean_surface.wave_cycle_sec = val;
+    }
+    if let Some(val) = parse_optional_f32(args, "--shore-crash", "render vox-preview")? {
+        ocean_surface.shore_crash_strength = val;
+    }
+    if let Some(val) = parse_optional_f32(args, "--wall-splash", "render vox-preview")? {
+        ocean_surface.wall_splash_height = val;
+    }
+
     let opts = VoxPreviewOptions {
         placements,
         stage_size,
@@ -567,6 +593,11 @@ fn cmd_render_vox_preview(
             .unwrap_or(0.0),
         sakura_petals: parse_optional_u32(args, "--petals", "render vox-preview")?.unwrap_or(0),
         time_sec: parse_optional_f32(args, "--time-sec", "render vox-preview")?.unwrap_or(1.4),
+        auto_bob: has_flag(args, "--auto-bob"),
+        frames: parse_optional_u32(args, "--frames", "render vox-preview")?.unwrap_or(1),
+        fps: parse_optional_f32(args, "--fps", "render vox-preview")?.unwrap_or(12.0),
+        out_frames_dir: flag_value(args, "--out-frames").map(PathBuf::from),
+        ocean_surface: ocean_surface.sanitized(),
     };
 
     let owned_gpu;
